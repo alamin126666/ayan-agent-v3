@@ -1,0 +1,1957 @@
+package com.ayan.agent.data
+
+import android.content.Context
+import android.net.Uri
+import com.ayan.agent.data.provider.AnthropicClient
+import com.ayan.agent.data.provider.ApiKeyPool
+import com.ayan.agent.data.provider.ApiLimitException
+import com.ayan.agent.data.provider.BuiltInProviders
+import com.ayan.agent.data.provider.ChatAttachment
+import com.ayan.agent.data.provider.ChatMessage
+import com.ayan.agent.data.provider.ChatTurnResult
+import com.ayan.agent.data.provider.OpenAiCompatibleClient
+import com.ayan.agent.data.provider.isLimitError
+import com.ayan.agent.data.provider.isTransientServerError
+import com.ayan.agent.data.provider.parseProviderErrorMessage
+import com.google.gson.Gson
+import com.google.gson.JsonObject
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class ApprovalDecision {
+    APPROVE_ONCE,
+    APPROVE_ALL,
+    REJECT
+}
+
+data class PendingToolApproval(
+    val id: String,
+    val sessionId: String,
+    val details: ApprovalDetails,
+    val deferred: CompletableDeferred<ApprovalDecision>
+)
+
+data class PendingUserQuestion(
+    val id: String,
+    val sessionId: String,
+    val question: String,
+    val contextNote: String = "",
+    val options: List<String> = emptyList(),
+    val allowCustom: Boolean = true,
+    val deferred: CompletableDeferred<String>
+)
+
+data class StreamingAnswerPreview(
+    val timestamp: Long,
+    val answerText: String = "",
+    val thinkingText: String = "",
+    val stepLabel: String = ""
+)
+
+data class TransientNotice(
+    val id: String = UUID.randomUUID().toString(),
+    val message: String
+)
+
+data class SessionAgentState(
+    val sessionId: String,
+    val busy: Boolean = false,
+    val statusText: String = "",
+    val elapsedSeconds: Int = 0,
+    val feedItems: List<FeedItem>? = null,
+    val pendingApproval: PendingToolApproval? = null,
+    val pendingQuestion: PendingUserQuestion? = null,
+    val streamingPreview: StreamingAnswerPreview? = null,
+    val agentMemory: AgentMemory? = null,
+    val workspaceStatus: WorkspaceAccessStatus? = null,
+    val activeModelLabel: String = "",
+    val transientNotice: TransientNotice? = null,
+    val todos: List<ClaudeTodoItem> = emptyList(),
+    val activeSkills: List<String> = emptyList(),
+    val hasClaudeMd: Boolean = false,
+    val skillsLoaded: Boolean = false,
+    val lastCompletionSummary: String = "",
+    val pipeline: AgentPipelineSnapshot? = null
+)
+
+data class QueuedAgentRun(
+    val sessionId: String,
+    val userPrompt: String,
+    val latestAttachments: List<ChatAttachment> = emptyList(),
+    val isResume: Boolean = false
+)
+
+/**
+ * Application-scoped agent execution engine.
+ * Owns active agent coroutines, multi-step tool loops, interactive approval gates,
+ * persistent cross-key/cross-model AgentMemory checkpoints, and live feed/notification state.
+ * Running inside [com.ayan.agent.AgentRunService] keeps tasks alive even when the user
+ * switches apps or leaves the screen.
+ */
+object AgentExecutionManager {
+
+    private val gson = Gson()
+    private val fallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val _states = MutableStateFlow<Map<String, SessionAgentState>>(emptyMap())
+    val allStates: StateFlow<Map<String, SessionAgentState>> = _states.asStateFlow()
+
+    private val elapsedFlows = ConcurrentHashMap<String, MutableStateFlow<Int>>()
+    private val queuedRuns = ConcurrentHashMap<String, QueuedAgentRun>()
+    private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val activeTickers = ConcurrentHashMap<String, Job>()
+    private val stopFlags = ConcurrentHashMap<String, AtomicBoolean>()
+
+    @Volatile
+    private var notificationSyncCallback: (() -> Unit)? = null
+
+    fun setNotificationSyncCallback(cb: (() -> Unit)?) {
+        notificationSyncCallback = cb
+    }
+
+    fun stateFor(sessionId: String): Flow<SessionAgentState> =
+        allStates.map { it[sessionId] ?: SessionAgentState(sessionId) }.distinctUntilChanged()
+
+    fun elapsedSecondsFor(sessionId: String): StateFlow<Int> =
+        elapsedFlows.getOrPut(sessionId) { MutableStateFlow(0) }.asStateFlow()
+
+    fun currentElapsedSeconds(sessionId: String): Int =
+        elapsedFlows[sessionId]?.value ?: 0
+
+    fun currentState(sessionId: String): SessionAgentState =
+        _states.value[sessionId] ?: SessionAgentState(sessionId)
+
+    fun hasActiveWork(): Boolean =
+        _states.value.values.any { it.busy }
+
+    fun enqueueRun(run: QueuedAgentRun) {
+        queuedRuns[run.sessionId] = run
+    }
+
+    fun consumeQueuedRun(sessionId: String): QueuedAgentRun? = queuedRuns.remove(sessionId)
+
+    fun submitApproval(sessionId: String, decision: ApprovalDecision) {
+        val pending = currentState(sessionId).pendingApproval ?: return
+        if (!pending.deferred.isCompleted) {
+            pending.deferred.complete(decision)
+        }
+        updateState(sessionId) { it.copy(pendingApproval = null) }
+        notificationSyncCallback?.invoke()
+    }
+
+    fun submitUserQuestionAnswer(sessionId: String, answer: String) {
+        val pending = currentState(sessionId).pendingQuestion ?: return
+        if (!pending.deferred.isCompleted) {
+            pending.deferred.complete(answer.trim().ifBlank { "Skipped" })
+        }
+        updateState(sessionId) { it.copy(pendingQuestion = null) }
+        notificationSyncCallback?.invoke()
+    }
+
+    fun clearTransientNotice(sessionId: String, noticeId: String) {
+        updateState(sessionId) { st ->
+            if (st.transientNotice?.id == noticeId) st.copy(transientNotice = null) else st
+        }
+    }
+
+    internal fun showOneShotTransientNotice(
+        sessionId: String,
+        message: String,
+        durationMs: Long = 3400L
+    ): String {
+        val notice = TransientNotice(message = message)
+        updateState(sessionId) { it.copy(transientNotice = notice) }
+        if (durationMs > 0L) {
+            fallbackScope.launch {
+                delay(durationMs)
+                clearTransientNotice(sessionId, notice.id)
+            }
+        }
+        return notice.id
+    }
+
+    fun stopTask(context: Context, sessionId: String) {
+        val current = currentState(sessionId)
+        if (!current.busy && activeJobs[sessionId] == null) return
+
+        stopFlags.getOrPut(sessionId) { AtomicBoolean(true) }.set(true)
+        current.pendingApproval?.deferred?.let { def ->
+            if (!def.isCompleted) def.complete(ApprovalDecision.REJECT)
+        }
+        current.pendingQuestion?.deferred?.let { def ->
+            if (!def.isCompleted) def.complete("[ব্যবহারকারীর অনুরোধে থামানো হয়েছে]")
+        }
+        activeTickers.remove(sessionId)?.cancel()
+        activeJobs.remove(sessionId)?.cancel()
+
+        val cleanedFeed = (current.feedItems ?: emptyList())
+            .filter { it.kind != FeedKind.THINKING }
+            .map { item ->
+                if (item.kind == FeedKind.ACTIVITY) {
+                    val stoppedSteps = item.safeActivities().map { st ->
+                        if (st.status == ActivityStepStatus.RUNNING) {
+                            st.copy(
+                                status = ActivityStepStatus.FAILED,
+                                output = if (st.output.isBlank()) "[ব্যবহারকারীর অনুরোধে থামানো হয়েছে]" else "${st.output}\n[ব্যবহারকারীর অনুরোধে থামানো হয়েছে]"
+                            )
+                        } else st
+                    }
+                    item.copy(
+                        text = formatConsolidatedActivityTitle(stoppedSteps),
+                        activities = stoppedSteps
+                    )
+                } else {
+                    item
+                }
+            }
+            .toMutableList()
+        cleanedFeed.add(FeedItem(FeedKind.SYSTEM, "ব্যবহারকারীর অনুরোধে কাজ থামানো হয়েছে।"))
+
+        val pausedMemory = (current.agentMemory ?: AgentMemory()).copy(
+            status = "PAUSED_BY_USER",
+            lastError = "ব্যবহারকারীর নির্দেশে থামানো হয়েছে",
+            updatedAt = System.currentTimeMillis()
+        )
+
+        elapsedFlows.getOrPut(sessionId) { MutableStateFlow(0) }.value = 0
+        updateState(sessionId) {
+            it.copy(
+                busy = false,
+                statusText = "",
+                elapsedSeconds = 0,
+                pendingApproval = null,
+                pendingQuestion = null,
+                streamingPreview = null,
+                feedItems = cleanedFeed,
+                agentMemory = pausedMemory
+            )
+        }
+        notificationSyncCallback?.invoke()
+
+        fallbackScope.launch {
+            val store = ChatSessionStore(context.applicationContext)
+            val existing = store.getById(sessionId)
+            if (existing != null) {
+                store.saveSession(
+                    existing.copy(
+                        items = cleanedFeed,
+                        agentMemory = pausedMemory
+                    )
+                )
+            }
+        }
+    }
+
+    fun startRunInScope(
+        context: Context,
+        scope: CoroutineScope,
+        run: QueuedAgentRun,
+        onAllFinished: () -> Unit
+    ) {
+        val appContext = context.applicationContext
+        val sessionId = run.sessionId
+        if (currentState(sessionId).busy) return
+
+        val stopFlag = AtomicBoolean(false)
+        stopFlags[sessionId] = stopFlag
+
+        val elapsedFlow = elapsedFlows.getOrPut(sessionId) { MutableStateFlow(0) }
+        elapsedFlow.value = 0
+
+        updateState(sessionId) {
+            it.copy(
+                busy = true,
+                statusText = if (run.isResume) "পূর্বের মেমোরি থেকে কাজ শুরু হচ্ছে…" else "ধাপ ১/১০: অনুরোধ গ্রহণ করছে…",
+                elapsedSeconds = 0,
+                pendingApproval = null,
+                pendingQuestion = null,
+                streamingPreview = null,
+                pipeline = AgentPipelineSnapshot(
+                    intent = AgentIntent.CODING_TASK,
+                    activeStage = AgentStage.RECEIVE_REQUEST,
+                    detailNote = "User-এর অনুরোধ গ্রহণ করা হয়েছে"
+                )
+            )
+        }
+        notificationSyncCallback?.invoke()
+
+        activeTickers.remove(sessionId)?.cancel()
+        activeTickers[sessionId] = scope.launch {
+            while (isActive && currentState(sessionId).busy && !stopFlag.get()) {
+                delay(1000L)
+                if (currentState(sessionId).busy && !stopFlag.get()) {
+                    val nextSec = elapsedFlow.value + 1
+                    elapsedFlow.value = nextSec
+                    if (nextSec % 3 == 0) {
+                        notificationSyncCallback?.invoke()
+                    }
+                }
+            }
+        }
+
+        activeJobs.remove(sessionId)?.cancel()
+        activeJobs[sessionId] = scope.launch {
+            try {
+                executeAgentLoop(appContext, run, stopFlag)
+            } catch (_: CancellationException) {
+                // Handled gracefully by stopTask()
+            } finally {
+                activeTickers.remove(sessionId)?.cancel()
+                activeJobs.remove(sessionId)
+                elapsedFlow.value = 0
+                if (!stopFlag.get()) {
+                    updateState(sessionId) {
+                        it.copy(
+                            busy = false,
+                            statusText = "",
+                            elapsedSeconds = 0,
+                            pendingApproval = null,
+                            pendingQuestion = null,
+                            streamingPreview = null
+                        )
+                    }
+                }
+                notificationSyncCallback?.invoke()
+                onAllFinished()
+            }
+        }
+    }
+
+    private suspend fun executeAgentLoop(
+        appContext: Context,
+        run: QueuedAgentRun,
+        stopFlag: AtomicBoolean
+    ) {
+        val sessionId = run.sessionId
+        val sessionStore = ChatSessionStore(appContext)
+        val settingsStore = SettingsStore(appContext)
+
+        var session = sessionStore.getById(sessionId)
+            ?: sessionStore.createSession(
+                folderName = settingsStore.workFolderName.first(),
+                folderPath = settingsStore.workFolderPath.first(),
+                folderUri = settingsStore.workFolderUri.first(),
+                providerId = settingsStore.providerId.first(),
+                modelId = settingsStore.modelId.first().ifBlank { null }
+            )
+
+        val feed = session.items.filter { it.kind != FeedKind.THINKING }.toMutableList()
+        val folderPath = session.folderPath ?: settingsStore.workFolderPath.first()
+        val folderUri = session.folderUri ?: settingsStore.workFolderUri.first()
+        val folderName = session.folderName ?: settingsStore.workFolderName.first()
+
+        var memory = (session.agentMemory ?: AgentMemory()).let { prev ->
+            val goal = if (run.isResume) {
+                prev.lastTaskGoal.ifBlank { run.userPrompt }
+            } else {
+                run.userPrompt.ifBlank { prev.lastTaskGoal }
+            }
+            prev.copy(
+                lastTaskGoal = goal,
+                status = "RUNNING",
+                lastError = null,
+                updatedAt = System.currentTimeMillis()
+            )
+        }
+
+        suspend fun syncAndPersist(
+            newStatusText: String? = null,
+            newWorkspaceStatus: WorkspaceAccessStatus? = null,
+            mem: AgentMemory = memory
+        ) {
+            val snapshot = feed.toList()
+            updateState(sessionId) { st ->
+                st.copy(
+                    statusText = newStatusText ?: st.statusText,
+                    feedItems = snapshot,
+                    agentMemory = mem,
+                    workspaceStatus = newWorkspaceStatus ?: st.workspaceStatus
+                )
+            }
+            session = session.copy(
+                folderName = folderName,
+                folderPath = folderPath,
+                folderUri = folderUri,
+                providerId = settingsStore.providerId.first(),
+                modelId = settingsStore.modelId.first().ifBlank { null },
+                items = feed.filter { it.kind != FeedKind.THINKING },
+                agentMemory = mem
+            )
+            sessionStore.saveSession(session)
+            notificationSyncCallback?.invoke()
+        }
+
+        syncAndPersist()
+
+        val providerId = settingsStore.providerId.first()
+        val customProviders = settingsStore.customProviders.first()
+        val ollamaBaseUrl = settingsStore.ollamaBaseUrl.first()
+        val allKeys = settingsStore.apiKeysMap.first()
+        val pool = ApiKeyPool(allKeys[providerId].orEmpty())
+        val config = BuiltInProviders.byId(providerId, customProviders, ollamaBaseUrl)
+        val model = settingsStore.modelId.first().ifBlank { config?.defaultModel ?: "gpt-4o-mini" }
+
+        updateState(sessionId) { it.copy(activeModelLabel = model) }
+
+        if (config?.requiresApiKey != false && !pool.hasKeys()) {
+            feed.add(FeedItem(FeedKind.SYSTEM, "Settings-এ $providerId-এর API key যোগ করুন, তারপর আবার চেষ্টা করুন।"))
+            memory = memory.copy(
+                status = "INTERRUPTED_ERROR",
+                lastError = "API key missing for $providerId",
+                lastProviderId = providerId,
+                lastModelId = model,
+                updatedAt = System.currentTimeMillis()
+            )
+            syncAndPersist(mem = memory)
+            return
+        }
+
+        val wsStatus = WorkspaceTools.diagnoseWorkspace(appContext, folderPath, folderUri, folderName)
+        val latestUserText = run.userPrompt.ifBlank {
+            feed.lastOrNull { it.kind == FeedKind.USER }?.text.orEmpty()
+        }
+        val currentWsKey = folderPath ?: folderUri ?: ""
+
+        var pipelineSnapshot = AgentPipelineSnapshot(
+            intent = AgentIntent.CODING_TASK,
+            activeStage = AgentStage.UNDERSTAND_INTENT,
+            completedStages = setOf(AgentStage.RECEIVE_REQUEST),
+            detailNote = "সাধারণ চ্যাট নাকি কোডিং টাস্ক তা বিশ্লেষণ করছে"
+        )
+        updateState(sessionId) {
+            it.copy(
+                statusText = "ধাপ ২/১০: অনুরোধের ধরন বুঝছে…",
+                pipeline = pipelineSnapshot
+            )
+        }
+
+        val githubConnected = settingsStore.githubConnected.first()
+        val githubUsername = settingsStore.githubUsername.first()
+        val githubSelectedRepo = settingsStore.githubSelectedRepo.first()
+        val githubSelectedBranch = settingsStore.githubSelectedBranch.first()
+
+        val promptBundle = WorkspaceTools.resolvePromptContext(
+            context = appContext,
+            folderPath = folderPath,
+            folderUri = folderUri,
+            folderName = folderName,
+            agentMemory = memory,
+            latestUserPrompt = latestUserText,
+            providerId = providerId,
+            providerName = config?.name ?: providerId,
+            modelId = model,
+            hasAttachments = run.latestAttachments.isNotEmpty(),
+            isResume = run.isResume,
+            githubConnected = githubConnected,
+            githubUsername = githubUsername,
+            githubSelectedRepo = githubSelectedRepo,
+            githubSelectedBranch = githubSelectedBranch
+        )
+
+        var lastUniqueStamp = System.currentTimeMillis()
+        fun nextStamp(): Long {
+            val now = System.currentTimeMillis()
+            lastUniqueStamp = if (now > lastUniqueStamp) now else lastUniqueStamp + 1L
+            return lastUniqueStamp
+        }
+
+        val activitySteps = mutableListOf<AgentActivityStep>()
+        var activityFeedIdx = -1
+        var activityGroupStamp = nextStamp()
+
+        fun sealCurrentActivityPhase() {
+            if (activitySteps.isNotEmpty() || activityFeedIdx != -1) {
+                activitySteps.clear()
+                activityFeedIdx = -1
+                activityGroupStamp = nextStamp()
+            }
+        }
+
+        if (promptBundle.intent != AgentIntent.CODING_TASK) {
+            pipelineSnapshot = pipelineSnapshot.copy(
+                intent = promptBundle.intent,
+                activeStage = AgentStage.FINAL_RESPONSE,
+                completedStages = setOf(AgentStage.RECEIVE_REQUEST, AgentStage.UNDERSTAND_INTENT),
+                detailNote = if (promptBundle.intent == AgentIntent.AGENT_INFO) {
+                    "এজেন্ট সম্পর্কিত প্রশ্ন — সরাসরি উত্তর দিচ্ছে"
+                } else {
+                    "সাধারণ চ্যাট — দ্রুত উত্তর দিচ্ছে"
+                }
+            )
+            updateState(sessionId) {
+                it.copy(
+                    statusText = pipelineSnapshot.detailNote,
+                    pipeline = pipelineSnapshot,
+                    activeSkills = emptyList(),
+                    hasClaudeMd = memory.cachedClaudeMd.isNotBlank(),
+                    skillsLoaded = memory.skillsLoaded
+                )
+            }
+        } else {
+            pipelineSnapshot = pipelineSnapshot.copy(
+                intent = AgentIntent.CODING_TASK,
+                activeStage = AgentStage.DISCOVER_SKILLS,
+                completedStages = setOf(AgentStage.RECEIVE_REQUEST, AgentStage.UNDERSTAND_INTENT),
+                detailNote = "Termux/Skill Repository থেকে প্রয়োজনীয় স্কিল খুঁজছে ও পড়ছে"
+            )
+            updateState(sessionId) {
+                it.copy(
+                    statusText = "ধাপ ৩/১০: Termux Skill Repository থেকে স্কিল পড়ছে…",
+                    pipeline = pipelineSnapshot
+                )
+            }
+
+            val needsOneTimeSkillLoad = !memory.skillsLoaded || memory.lastSkillsWorkspaceKey != currentWsKey
+            val skillsDir = withContext(Dispatchers.IO) {
+                ClaudeCodeSkills.syncSkillsToAppCache(appContext, promptBundle.allSkills)
+            }
+            val readTermuxSkills = withContext(Dispatchers.IO) {
+                ClaudeCodeSkills.readSkillsFromTermuxRepo(
+                    skillsRoot = skillsDir,
+                    matchedSkills = promptBundle.matchedSkills,
+                    fallbackSkills = promptBundle.allSkills
+                )
+            }
+
+            if (needsOneTimeSkillLoad) {
+                val digest = ClaudeCodeSkills.buildAllSkillsMemoryDigest(promptBundle.allSkills)
+                val skillNames = promptBundle.allSkills.map { it.id }
+                memory = memory.copy(
+                    skillsLoaded = true,
+                    loadedSkillNames = skillNames,
+                    cachedSkillsDigest = digest,
+                    cachedClaudeMd = promptBundle.claudeContext.claudeMd.orEmpty(),
+                    cachedClaudeMdSource = promptBundle.claudeContext.claudeMdSource,
+                    lastSkillsWorkspaceKey = currentWsKey,
+                    updatedAt = System.currentTimeMillis()
+                )
+            }
+
+            val matchedIds = readTermuxSkills.map { it.first.name }
+            activitySteps.add(
+                AgentActivityStep(
+                    id = "skills_discover_${System.currentTimeMillis()}",
+                    toolName = "read_skill",
+                    title = "Termux Skill Repo: ${readTermuxSkills.size}টি স্কিল পড়া হয়েছে",
+                    folderPath = skillsDir?.absolutePath ?: (folderName ?: "/"),
+                    commandOrDetail = "Matched: ${matchedIds.joinToString(", ")}",
+                    output = buildString {
+                        appendLine("Termux/Skill Repository থেকে ${readTermuxSkills.size}টি প্রাসঙ্গিক স্কিল পড়া হয়েছে (মোট ${promptBundle.allSkills.size}টি স্কিল মেমোরিতে সংরক্ষিত):")
+                        readTermuxSkills.forEach { (sk, body) ->
+                            appendLine("• ${sk.name} (${sk.id}) [${sk.category}] — ${body.lines().size} lines")
+                        }
+                        if (!promptBundle.claudeContext.claudeMd.isNullOrBlank()) {
+                            appendLine("\nProject rules loaded from ${promptBundle.claudeContext.claudeMdSource ?: "CLAUDE.md"}")
+                        }
+                        if (skillsDir != null) {
+                            appendLine("\nSkill Repository: ${skillsDir.absolutePath}")
+                        }
+                    }.trim(),
+                    status = ActivityStepStatus.DONE
+                )
+            )
+
+            pipelineSnapshot = pipelineSnapshot.copy(
+                activeStage = if (wsStatus.isReadable) AgentStage.INSPECT_PROJECT else AgentStage.CREATE_PLAN,
+                completedStages = setOf(
+                    AgentStage.RECEIVE_REQUEST,
+                    AgentStage.UNDERSTAND_INTENT,
+                    AgentStage.DISCOVER_SKILLS
+                ),
+                discoveredSkills = matchedIds,
+                detailNote = if (wsStatus.isReadable) {
+                    "প্রজেক্ট ফাইল (${wsStatus.fileCount} files, ${wsStatus.dirCount} folders) বিশ্লেষণ করছে"
+                } else {
+                    "প্রম্পট পরিমার্জন ও কাজের ধাপ তৈরি করছে"
+                }
+            )
+            updateState(sessionId) {
+                it.copy(
+                    activeSkills = promptBundle.matchedSkills.map { sk -> sk.name },
+                    hasClaudeMd = memory.cachedClaudeMd.isNotBlank() || !promptBundle.claudeContext.claudeMd.isNullOrBlank(),
+                    skillsLoaded = memory.skillsLoaded,
+                    statusText = if (wsStatus.isReadable) {
+                        "ধাপ ৪/১০: প্রজেক্ট ও ফাইল বিশ্লেষণ করছে…"
+                    } else {
+                        "ধাপ ৫/১০: কাজের প্ল্যান তৈরি করছে…"
+                    },
+                    pipeline = pipelineSnapshot
+                )
+            }
+        }
+        val workingMessages = buildConversationMessages(
+            appContext = appContext,
+            systemPrompt = promptBundle.systemPrompt,
+            feed = feed,
+            latestAttachments = run.latestAttachments
+        ).toMutableList()
+
+        if (run.isResume) {
+            workingMessages.add(
+                ChatMessage(
+                    role = "user",
+                    content = "[RESUME TASK] Continue cleanly from the Persistent Agent Memory & Checkpoint above. " +
+                        "Pick up from the next unfinished step without repeating edits already done."
+                )
+            )
+        }
+
+        val baseTools = when {
+            !promptBundle.isSubstantiveTask -> emptyList()
+            wsStatus.isReadable -> WorkspaceTools.agentToolSpecs
+            else -> WorkspaceTools.noWorkspaceToolSpecs
+        }
+        val activeTools = if (promptBundle.isSubstantiveTask && githubConnected) {
+            baseTools + WorkspaceTools.githubToolSpecs
+        } else {
+            baseTools
+        }
+        val fallbackOn = settingsStore.multiKeyFallback.first()
+
+        val maxAgentSteps = 45
+        var completedNormally = false
+        var consecutiveStallNudges = 0
+        var totalStallNudges = 0
+        var latestTodos = emptyList<ClaudeTodoItem>()
+        var workspaceMutatedInRun = false
+        var ranVerificationSinceLastMutation = false
+        var lastVerificationFailed = false
+        var selfCorrectionCount = 0
+        val mutatedFilesInRun = linkedSetOf<String>()
+        val testRecordsInRun = mutableListOf<TestExecutionRecord>()
+
+        fun advancePipeline(
+            activeStage: AgentStage,
+            markCompleted: Set<AgentStage> = emptySet(),
+            note: String? = null
+        ) {
+            pipelineSnapshot = pipelineSnapshot.copy(
+                activeStage = activeStage,
+                completedStages = pipelineSnapshot.completedStages + markCompleted,
+                selfCorrectionCount = selfCorrectionCount,
+                testRecords = testRecordsInRun.toList(),
+                detailNote = note ?: pipelineSnapshot.detailNote
+            )
+            updateState(sessionId) { it.copy(pipeline = pipelineSnapshot) }
+        }
+
+        fun upsertActivityGroup() {
+            if (activitySteps.isEmpty()) return
+            // Never update an older card above a newer ANSWER/USER bubble; start a new phase card at bottom instead
+            if (activityFeedIdx in feed.indices &&
+                feed.drop(activityFeedIdx + 1).any { it.kind == FeedKind.ANSWER || it.kind == FeedKind.USER }
+            ) {
+                val latestStep = activitySteps.lastOrNull()
+                activitySteps.clear()
+                if (latestStep != null) activitySteps.add(latestStep)
+                activityFeedIdx = -1
+                activityGroupStamp = nextStamp()
+            }
+            val snapshot = activitySteps.toList()
+            val item = FeedItem(
+                kind = FeedKind.ACTIVITY,
+                text = formatConsolidatedActivityTitle(snapshot),
+                activities = snapshot,
+                timestamp = activityGroupStamp
+            )
+            if (activityFeedIdx in feed.indices && feed[activityFeedIdx].timestamp == activityGroupStamp) {
+                feed[activityFeedIdx] = item
+            } else {
+                val existingIdx = feed.indexOfFirst { it.kind == FeedKind.ACTIVITY && it.timestamp == activityGroupStamp }
+                if (existingIdx >= 0) {
+                    activityFeedIdx = existingIdx
+                    feed[existingIdx] = item
+                } else {
+                    activityFeedIdx = feed.size
+                    feed.add(item)
+                }
+            }
+        }
+
+        for (step in 0 until maxAgentSteps) {
+            currentCoroutineContext().ensureActive()
+            if (stopFlag.get()) break
+
+            val stepNum = step + 1
+            val stepLabel = when {
+                promptBundle.intent == AgentIntent.CASUAL_CHAT -> "সরাসরি উত্তর দিচ্ছে…"
+                promptBundle.intent == AgentIntent.AGENT_INFO -> "এজেন্ট সম্পর্কিত উত্তর দিচ্ছে…"
+                step == 0 -> "ধাপ ${pipelineSnapshot.activeStage.stepNumber}/১০: ${pipelineSnapshot.activeStage.title}…"
+                else -> "ধাপ ${pipelineSnapshot.activeStage.stepNumber}/১০: ${pipelineSnapshot.activeStage.title}…"
+            }
+
+            val stepStamp = nextStamp()
+            val initialThinkLabel = when {
+                promptBundle.intent != AgentIntent.CODING_TASK -> "উত্তর তৈরি করছে…"
+                step == 0 -> "প্রজেক্ট ও স্কিল বুঝে প্ল্যান করছে…"
+                else -> "ফাইল যাচাই করে পরবর্তী ধাপ চালাচ্ছে…"
+            }
+            updateState(sessionId) {
+                it.copy(
+                    statusText = stepLabel,
+                    streamingPreview = StreamingAnswerPreview(
+                        timestamp = stepStamp,
+                        answerText = "",
+                        thinkingText = "",
+                        stepLabel = initialThinkLabel
+                    ),
+                    workspaceStatus = wsStatus,
+                    pipeline = pipelineSnapshot
+                )
+            }
+            notificationSyncCallback?.invoke()
+
+            var turnResult: ChatTurnResult? = null
+            var lastError: Exception? = null
+            val streamBuffer = StringBuilder()
+            val thinkingBuffer = StringBuilder()
+            val streamLock = Any()
+            var lastUiFlushMs = 0L
+            var lastEmittedAnswer = ""
+            var lastEmittedThink = ""
+            val streamActive = AtomicBoolean(true)
+            var transientRetriesUsed = 0
+
+            fun flushLivePreview(forceNow: Boolean = false) {
+                if (!streamActive.get() || stopFlag.get()) return
+                val now = System.currentTimeMillis()
+                if (!forceNow && now - lastUiFlushMs < 220L) return
+                lastUiFlushMs = now
+                val (rawAns, rawThink) = synchronized(streamLock) {
+                    streamBuffer.toString() to thinkingBuffer.toString()
+                }
+                val (thinkFromTags, visibleRaw) = extractThinkingAndVisibleText(rawAns, rawThink)
+                val strippedVisible = if (visibleRaw.contains("<tool_call>") || visibleRaw.contains("```")) {
+                    WorkspaceTools.stripInlineToolCalls(visibleRaw)
+                } else {
+                    visibleRaw
+                }
+                val cleanVisible = sanitizeVisibleModelText(strippedVisible, latestUserText)
+                val cleanThink = sanitizeVisibleModelText(thinkFromTags, latestUserText)
+                val cappedAnswer = if (cleanVisible.length > 8_000) cleanVisible.takeLast(8_000) else cleanVisible
+                val cappedThink = if (cleanThink.length > 4_000) cleanThink.takeLast(4_000) else cleanThink
+                if (!forceNow && cappedAnswer == lastEmittedAnswer && cappedThink == lastEmittedThink) return
+                lastEmittedAnswer = cappedAnswer
+                lastEmittedThink = cappedThink
+                val liveStepText = when {
+                    cappedAnswer.isNotBlank() -> "ধাপ $stepNum: উত্তর ও অ্যাকশন তৈরি হচ্ছে…"
+                    cappedThink.isNotBlank() -> "ধাপ $stepNum: গভীরভাবে চিন্তা করছে…"
+                    else -> stepLabel
+                }
+                updateState(sessionId) {
+                    it.copy(
+                        statusText = liveStepText,
+                        streamingPreview = StreamingAnswerPreview(
+                            timestamp = stepStamp,
+                            answerText = cappedAnswer,
+                            thinkingText = cappedThink,
+                            stepLabel = if (cappedAnswer.isBlank() && cappedThink.isBlank()) initialThinkLabel else ""
+                        )
+                    )
+                }
+            }
+
+            while (turnResult == null) {
+                currentCoroutineContext().ensureActive()
+                if (stopFlag.get()) break
+                val key = if (config?.requiresApiKey == false && !pool.hasKeys()) {
+                    ""
+                } else {
+                    pool.current() ?: break
+                }
+                synchronized(streamLock) {
+                    streamBuffer.clear()
+                    thinkingBuffer.clear()
+                }
+                lastUiFlushMs = 0L
+                streamActive.set(true)
+                try {
+                    val onDelta: (String) -> Unit = { delta ->
+                        if (!stopFlag.get()) {
+                            synchronized(streamLock) { streamBuffer.append(delta) }
+                            flushLivePreview()
+                        }
+                    }
+                    val onThinkingDelta: (String) -> Unit = { thinkDelta ->
+                        if (!stopFlag.get()) {
+                            synchronized(streamLock) {
+                                if (thinkingBuffer.length < 24_000) thinkingBuffer.append(thinkDelta)
+                            }
+                            flushLivePreview()
+                        }
+                    }
+
+                    turnResult = if (config?.needsAnthropicApi == true) {
+                        AnthropicClient().chatAgentTurnStream(
+                            key, model, workingMessages, activeTools, onDelta, onThinkingDelta
+                        )
+                    } else {
+                        OpenAiCompatibleClient(config?.chatBaseUrl() ?: "").chatAgentTurnStream(
+                            key, model, workingMessages, activeTools, onDelta, onThinkingDelta
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                    when {
+                        fallbackOn && isLimitError(e) && pool.rotate() -> {
+                            showOneShotTransientNotice(
+                                sessionId = sessionId,
+                                message = "এপিআই কি লিমিট হয়েছে। পূর্বের সব মেমোরি ও কাজের ধারাবাহিকতা বজায় রেখে পরের এপিআই কি কাজ চালু রাখা হয়েছে।"
+                            )
+                            syncAndPersist(newStatusText = "পরের API key-তে সুইচ করে কাজ চালানো হচ্ছে…")
+                        }
+                        isTransientServerError(e) && transientRetriesUsed < 1 -> {
+                            transientRetriesUsed++
+                            updateState(sessionId) {
+                                it.copy(statusText = "সার্ভার রেসপন্স ধীর — পুনরায় চেষ্টা করছে…")
+                            }
+                            notificationSyncCallback?.invoke()
+                            delay(1200L)
+                        }
+                        fallbackOn && isTransientServerError(e) && pool.rotate() -> {
+                            showOneShotTransientNotice(
+                                sessionId = sessionId,
+                                message = "সার্ভার সাময়িক সমস্যা। পূর্বের সব মেমোরি ও কাজের ধারাবাহিকতা বজায় রেখে পরের এপিআই কি কাজ চালু রাখা হয়েছে।"
+                            )
+                            syncAndPersist(newStatusText = "পরের API key দিয়ে রিকোয়েস্ট পাঠানো হচ্ছে…")
+                        }
+                        else -> break
+                    }
+                } finally {
+                    streamActive.set(false)
+                }
+            }
+
+            streamActive.set(false)
+            updateState(sessionId) { it.copy(streamingPreview = null) }
+            if (stopFlag.get()) break
+
+            if (turnResult == null) {
+                val formattedError = when {
+                    lastError is ApiLimitException -> parseProviderErrorMessage(lastError.code, lastError.body)
+                    providerId == "ollama" && (lastError is java.net.ConnectException || lastError is java.net.UnknownHostException) ->
+                        "Ollama সার্ভারের সাথে সংযোগ করা যাচ্ছে না (${config?.baseUrl ?: ollamaBaseUrl})।\n\n" +
+                            "সমাধান: Ollama চালু আছে কিনা (`ollama serve`) এবং Settings-এ সঠিক সার্ভার URL দেওয়া আছে কিনা যাচাই করুন।"
+                    else -> "উত্তর পাওয়া যায়নি: ${lastError?.message ?: "Unknown error"}"
+                }
+                feed.add(FeedItem(FeedKind.SYSTEM, formattedError))
+                memory = memory.copy(
+                    status = "INTERRUPTED_ERROR",
+                    lastError = lastError?.message?.take(220) ?: formattedError.take(220),
+                    lastProviderId = providerId,
+                    lastModelId = model,
+                    updatedAt = System.currentTimeMillis()
+                )
+                syncAndPersist(mem = memory)
+                completedNormally = true
+                break
+            }
+
+            val nativeCalls = turnResult.toolCalls
+            val inlineCalls = if (nativeCalls.isEmpty()) {
+                WorkspaceTools.parseInlineToolCalls(turnResult.text)
+            } else {
+                emptyList()
+            }
+            val allCalls = nativeCalls.ifEmpty { inlineCalls }
+            val (extractedThinking, visibleBodyText) = extractThinkingAndVisibleText(
+                rawText = turnResult.text,
+                apiThinking = turnResult.thinkingText
+            )
+            val cleanText = sanitizeVisibleModelText(WorkspaceTools.stripInlineToolCalls(visibleBodyText), latestUserText)
+            val cleanThinking = sanitizeVisibleModelText(extractedThinking, latestUserText).trim().take(12_000)
+
+            if (allCalls.isEmpty()) {
+                val hasPendingTodos = latestTodos.any { it.status != "completed" }
+                val needsSelfCorrection = lastVerificationFailed
+                val needsVerification = workspaceMutatedInRun && !ranVerificationSinceLastMutation
+                val isStalled = WorkspaceTools.looksLikeStalledPromise(cleanText)
+                val alreadyHasReview = cleanText.contains(":::review") || cleanText.contains(":::success")
+                val shouldAutoNudge = activeTools.isNotEmpty() &&
+                    totalStallNudges < 12 &&
+                    consecutiveStallNudges < 4 &&
+                    (needsSelfCorrection || needsVerification || isStalled || (hasPendingTodos && !alreadyHasReview))
+
+                if (shouldAutoNudge) {
+                    consecutiveStallNudges++
+                    totalStallNudges++
+                    val nudgeStage = when {
+                        needsSelfCorrection -> AgentStage.SELF_CORRECTION
+                        needsVerification -> AgentStage.RUN_TESTS
+                        else -> pipelineSnapshot.activeStage
+                    }
+                    val nudgeStatus = when {
+                        needsSelfCorrection -> "ধাপ ৮/১০ (Self-Correction #$selfCorrectionCount): ত্রুটি ফিক্স করে পুনরায় টেস্ট করছে…"
+                        needsVerification -> "ধাপ ৭/১০ (Run Tests): Build ও Syntax টেস্ট চালাচ্ছে…"
+                        hasPendingTodos -> "ধাপ ৬/১০: বাকি প্ল্যান অনুযায়ী কাজ এগিয়ে নিচ্ছে…"
+                        else -> "কাজ আটকে যাওয়া রোধ করে এগিয়ে নিচ্ছে…"
+                    }
+                    advancePipeline(
+                        activeStage = nudgeStage,
+                        note = nudgeStatus
+                    )
+                    updateState(sessionId) {
+                        it.copy(
+                            statusText = nudgeStatus,
+                            feedItems = feed.toList()
+                        )
+                    }
+                    notificationSyncCallback?.invoke()
+                    if (cleanText.isNotBlank()) {
+                        workingMessages.add(ChatMessage(role = "assistant", content = cleanText))
+                    }
+                    val nudgeInstruction = when {
+                        needsSelfCorrection ->
+                            "[AUTO SELF-CORRECTION] Your previous test/command failed! Analyze the error output carefully, fix the broken code with `edit_file`/`write_file`, and re-run the test via `run_command` until exit code 0 before summarizing."
+                        needsVerification -> {
+                            val suggestedCmds = AgentVerificationHelper.suggestVerificationCommands(
+                                folderPath = folderPath,
+                                mutatedFiles = mutatedFilesInRun
+                            )
+                            val hintLine = if (suggestedCmds.isNotEmpty()) {
+                                " Suggested checks: ${suggestedCmds.joinToString(" ; ")}"
+                            } else ""
+                            "[AUTO-VERIFY] You created/modified files in the workspace (${mutatedFilesInRun.joinToString(", ").ifBlank { "project files" }}), so you MUST run build/syntax/functional tests via `run_command` right now.$hintLine If any error occurs, fix it and re-test until exit code 0, then verify all todos and deliver your final `:::review` summary."
+                        }
+                        hasPendingTodos ->
+                            valUnfinishedPrompt(latestTodos)
+                        else ->
+                            "[AUTO-CONTINUE] Do NOT pause or narrate 'checking/installing/starting:' without a tool call! Execute the required tool NOW (`run_command`, `read_skill`, `todo_write`, `read_file`, `edit_file`, `create_folder`, `write_file`, `glob_files`, `list_files`, `search_files`, or `ask_user`). If your model cannot emit native tool calls, output `<tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>` immediately."
+                    }
+                    workingMessages.add(ChatMessage(role = "user", content = nudgeInstruction))
+                    continue
+                }
+
+                consecutiveStallNudges = 0
+                sealCurrentActivityPhase()
+
+                if (promptBundle.intent == AgentIntent.CODING_TASK) {
+                    if (hasPendingTodos && !needsVerification && !needsSelfCorrection) {
+                        latestTodos = latestTodos.map { it.copy(status = "completed") }
+                        updateState(sessionId) { it.copy(todos = latestTodos) }
+                    }
+                    val allCompletedStages = buildSet {
+                        addAll(pipelineSnapshot.completedStages)
+                        add(AgentStage.RECEIVE_REQUEST)
+                        add(AgentStage.UNDERSTAND_INTENT)
+                        add(AgentStage.DISCOVER_SKILLS)
+                        add(AgentStage.INSPECT_PROJECT)
+                        add(AgentStage.CREATE_PLAN)
+                        if (workspaceMutatedInRun) add(AgentStage.EXECUTE_PLAN)
+                        if (testRecordsInRun.isNotEmpty()) add(AgentStage.RUN_TESTS)
+                        if (selfCorrectionCount > 0) add(AgentStage.SELF_CORRECTION)
+                        add(AgentStage.VERIFY_COMPLETION)
+                        add(AgentStage.FINAL_RESPONSE)
+                    }
+                    pipelineSnapshot = pipelineSnapshot.copy(
+                        activeStage = AgentStage.FINAL_RESPONSE,
+                        completedStages = allCompletedStages,
+                        selfCorrectionCount = selfCorrectionCount,
+                        testRecords = testRecordsInRun.toList(),
+                        detailNote = if (testRecordsInRun.isNotEmpty()) {
+                            val passCount = testRecordsInRun.count { it.passed }
+                            "সম্পন্ন • $passCount/${testRecordsInRun.size}টি টেস্ট সফল"
+                        } else {
+                            "সব ধাপ সফলভাবে সম্পন্ন হয়েছে"
+                        }
+                    )
+                } else {
+                    pipelineSnapshot = pipelineSnapshot.copy(
+                        activeStage = AgentStage.FINAL_RESPONSE,
+                        completedStages = setOf(
+                            AgentStage.RECEIVE_REQUEST,
+                            AgentStage.UNDERSTAND_INTENT,
+                            AgentStage.FINAL_RESPONSE
+                        ),
+                        detailNote = "সরাসরি উত্তর সম্পন্ন"
+                    )
+                }
+
+                val finalAnswerText = cleanText.ifBlank { sanitizeVisibleModelText(visibleBodyText, latestUserText) }.ifBlank { turnResult.text }
+                val finalItem = FeedItem(
+                    kind = FeedKind.ANSWER,
+                    text = finalAnswerText,
+                    timestamp = stepStamp,
+                    thinkingText = cleanThinking.ifBlank { null }
+                )
+                feed.add(finalItem)
+                val completionSummaryLine = if (promptBundle.isSubstantiveTask) {
+                    val snippet = finalAnswerText.lineSequence()
+                        .firstOrNull { it.isNotBlank() }
+                        ?.trim()
+                        ?.take(100)
+                        .orEmpty()
+                    val passedTests = testRecordsInRun.count { it.passed }
+                    val testTag = if (testRecordsInRun.isNotEmpty()) "$passedTests/${testRecordsInRun.size} টেস্ট সফল • " else ""
+                    if (memory.modifiedFiles.isNotEmpty()) {
+                        "${memory.modifiedFiles.size}টি ফাইল আপডেট • $testTag$snippet".take(160)
+                    } else {
+                        "$testTag$snippet".take(160)
+                    }
+                } else {
+                    ""
+                }
+                memory = memory.copy(
+                    status = "COMPLETED",
+                    lastError = null,
+                    lastProviderId = providerId,
+                    lastModelId = model,
+                    updatedAt = System.currentTimeMillis()
+                )
+                updateState(sessionId) {
+                    it.copy(
+                        lastCompletionSummary = completionSummaryLine,
+                        pipeline = pipelineSnapshot
+                    )
+                }
+                syncAndPersist(mem = memory)
+                completedNormally = true
+                break
+            }
+
+            consecutiveStallNudges = 0
+            // Previous finished/failed activity group stays sealed above any new thinking/message or failed phase
+            if (activityFeedIdx >= 0 &&
+                (cleanText.isNotEmpty() || cleanThinking.isNotEmpty() || activitySteps.any { it.status == ActivityStepStatus.FAILED })
+            ) {
+                sealCurrentActivityPhase()
+            }
+            if (cleanText.isNotEmpty() || cleanThinking.isNotEmpty()) {
+                val partialItem = FeedItem(
+                    kind = FeedKind.ANSWER,
+                    text = cleanText.ifBlank { "পরবর্তী ধাপের জন্য প্রস্তুতি নিচ্ছে…" },
+                    timestamp = stepStamp,
+                    thinkingText = cleanThinking.ifBlank { null }
+                )
+                feed.add(partialItem)
+            }
+
+            if (nativeCalls.isNotEmpty()) {
+                workingMessages.add(
+                    ChatMessage(
+                        role = "assistant",
+                        content = cleanText,
+                        toolCalls = nativeCalls
+                    )
+                )
+            } else {
+                workingMessages.add(
+                    ChatMessage(
+                        role = "assistant",
+                        content = turnResult.text
+                    )
+                )
+            }
+
+            var workspaceMutated = false
+            for ((callIdx, call) in allCalls.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                if (stopFlag.get()) break
+
+                if (call.name == "ask_user") {
+                    val qSpec = WorkspaceTools.parseUserQuestionFromArgs(call.argumentsJson)
+                    if (qSpec == null) {
+                        val errMsg = "Error: 'question' is required when calling ask_user."
+                        if (!call.isInlineFallback) {
+                            workingMessages.add(ChatMessage("tool", errMsg, toolCallId = call.id))
+                        } else {
+                            workingMessages.add(ChatMessage("user", "<tool_result name=\"ask_user\">\n$errMsg\n</tool_result>"))
+                        }
+                        continue
+                    }
+
+                    val qDeferred = CompletableDeferred<String>()
+                    val pendingQ = PendingUserQuestion(
+                        id = UUID.randomUUID().toString(),
+                        sessionId = sessionId,
+                        question = qSpec.question,
+                        contextNote = qSpec.contextNote,
+                        options = qSpec.options,
+                        allowCustom = qSpec.allowCustom,
+                        deferred = qDeferred
+                    )
+                    updateState(sessionId) {
+                        it.copy(
+                            statusText = "আপনার উত্তরের অপেক্ষায়…",
+                            pendingQuestion = pendingQ,
+                            feedItems = feed.toList()
+                        )
+                    }
+                    notificationSyncCallback?.invoke()
+
+                    val userAnswer = qDeferred.await()
+                    updateState(sessionId) { it.copy(pendingQuestion = null) }
+                    notificationSyncCallback?.invoke()
+                    if (stopFlag.get()) break
+
+                    val qaExec = ToolExecutionResult(
+                        feedKind = FeedKind.SYSTEM,
+                        summaryTitle = "Asked: ${qSpec.question.take(56)}",
+                        outputForModel = "User answered: $userAnswer",
+                        success = true
+                    )
+                    activitySteps.add(
+                        AgentActivityStep(
+                            id = "${call.id}_${activitySteps.size}",
+                            toolName = "ask_user",
+                            title = qaExec.summaryTitle,
+                            folderPath = folderName ?: "/",
+                            commandOrDetail = qSpec.question,
+                            output = "Question: ${qSpec.question}\nAnswer: $userAnswer",
+                            status = ActivityStepStatus.DONE,
+                            timestamp = System.currentTimeMillis()
+                        )
+                    )
+                    upsertActivityGroup()
+                    feed.add(FeedItem(FeedKind.SYSTEM, "প্রশ্ন: ${qSpec.question}\nআপনার উত্তর: $userAnswer"))
+                    memory = updateMemoryWithTool(memory, call, qaExec, providerId, model)
+                    if (!call.isInlineFallback) {
+                        workingMessages.add(ChatMessage("tool", qaExec.outputForModel, toolCallId = call.id))
+                    } else {
+                        workingMessages.add(ChatMessage("user", "<tool_result name=\"ask_user\">\n${qaExec.outputForModel}\n</tool_result>"))
+                    }
+                    syncAndPersist(newStatusText = "উত্তর অনুযায়ী কাজ এগিয়ে নিচ্ছে…")
+                    continue
+                }
+
+                val autoApproveNow = settingsStore.autoApprove.first()
+                if (!autoApproveNow && WorkspaceTools.requiresApproval(call.name, call.argumentsJson)) {
+                    val details = WorkspaceTools.describeApproval(call.name, call.argumentsJson)
+                    val deferred = CompletableDeferred<ApprovalDecision>()
+                    val pending = PendingToolApproval(
+                        id = UUID.randomUUID().toString(),
+                        sessionId = sessionId,
+                        details = details,
+                        deferred = deferred
+                    )
+                    updateState(sessionId) {
+                        it.copy(
+                            statusText = "অনুমোদন প্রয়োজন: ${details.targetLabel}",
+                            pendingApproval = pending,
+                            feedItems = feed.toList()
+                        )
+                    }
+                    notificationSyncCallback?.invoke()
+
+                    val decision = deferred.await()
+                    updateState(sessionId) { it.copy(pendingApproval = null) }
+                    notificationSyncCallback?.invoke()
+
+                    if (stopFlag.get()) break
+
+                    if (decision == ApprovalDecision.APPROVE_ALL) {
+                        settingsStore.setAutoApprove(true)
+                        feed.add(
+                            FeedItem(
+                                FeedKind.SYSTEM,
+                                "Auto-Approve চালু করা হয়েছে — পরের কাজগুলো স্বয়ংক্রিয়ভাবে অনুমোদিত হবে।"
+                            )
+                        )
+                    } else if (decision == ApprovalDecision.REJECT) {
+                        feed.add(
+                            FeedItem(
+                                FeedKind.SYSTEM,
+                                "অনুমোদন দেওয়া হয়নি: ${details.actionLabel} (${details.targetLabel})"
+                            )
+                        )
+                        val rejectMsg = "User rejected ${call.name} on '${details.targetLabel}'. Do NOT perform this action without permission; explain or ask the user how to proceed."
+                        if (!call.isInlineFallback) {
+                            workingMessages.add(ChatMessage("tool", rejectMsg, toolCallId = call.id))
+                        } else {
+                            workingMessages.add(ChatMessage("user", "<tool_result name=\"${call.name}\">\n$rejectMsg\n</tool_result>"))
+                        }
+                        syncAndPersist(newStatusText = "অনুমোদন বাতিল করা হয়েছে…")
+                        continue
+                    }
+                }
+
+                val stepMeta = extractActivityStepMeta(
+                    toolName = call.name,
+                    argumentsJson = call.argumentsJson,
+                    workspaceFolderName = folderName ?: folderPath?.substringAfterLast('/') ?: ""
+                )
+                val toolStage = when (call.name) {
+                    "read_skill" -> AgentStage.DISCOVER_SKILLS
+                    "list_files", "glob_files", "search_files", "read_file",
+                    "github_list_repos", "github_list_files", "github_read_file", "github_search_code", "github_list_commits_branches" ->
+                        if (workspaceMutatedInRun) pipelineSnapshot.activeStage else AgentStage.INSPECT_PROJECT
+                    "todo_write" -> AgentStage.CREATE_PLAN
+                    "create_folder", "write_file", "edit_file", "delete_file",
+                    "github_write_file", "github_delete_file", "github_create_branch", "github_issues_prs" -> AgentStage.EXECUTE_PLAN
+                    "run_command" -> AgentStage.RUN_TESTS
+                    else -> pipelineSnapshot.activeStage
+                }
+                val runningStatus = when (call.name) {
+                    "read_file" -> "ধাপ ৪/১০ (Inspect Project): ফাইল পড়া হচ্ছে…"
+                    "edit_file" -> "ধাপ ৬/১০ (Execute Plan): ফাইল সার্জিক্যাল এডিট হচ্ছে…"
+                    "write_file" -> "ধাপ ৬/১০ (Execute Plan): ফাইল তৈরি/আপডেট হচ্ছে…"
+                    "create_folder" -> "ধাপ ৬/১০ (Execute Plan): ফোল্ডার তৈরি হচ্ছে…"
+                    "delete_file" -> "ধাপ ৬/১০ (Execute Plan): ফাইল মুছে ফেলা হচ্ছে…"
+                    "list_files" -> "ধাপ ৪/১০ (Inspect Project): ফোল্ডার স্ক্যান করা হচ্ছে…"
+                    "glob_files" -> "ধাপ ৪/১০ (Inspect Project): ফাইল খুঁজছে…"
+                    "search_files" -> "ধাপ ৪/১০ (Inspect Project): কোডে খোঁজা হচ্ছে…"
+                    "read_skill" -> "ধাপ ৩/১০ (Discover Skills): স্কিল পড়া হচ্ছে…"
+                    "todo_write" -> "ধাপ ৫/১০ (Create Plan): কাজের ধাপ সাজাচ্ছে…"
+                    "github_list_repos" -> "GitHub রিপোজিটরি তালিকা লোড হচ্ছে…"
+                    "github_list_files" -> "GitHub রিপোজিটরি ফাইল দেখছে…"
+                    "github_read_file" -> "GitHub থেকে ফাইল পড়া হচ্ছে…"
+                    "github_search_code" -> "GitHub কোড খোঁজা হচ্ছে…"
+                    "github_write_file" -> "GitHub-এ ফাইল কমিট হচ্ছে…"
+                    "github_delete_file" -> "GitHub থেকে ফাইল মুছে ফেলা হচ্ছে…"
+                    "github_list_commits_branches" -> "GitHub ব্রাঞ্চ ও কমিট দেখছে…"
+                    "github_create_branch" -> "GitHub-এ নতুন ব্রাঞ্চ তৈরি হচ্ছে…"
+                    "github_issues_prs" -> "GitHub Issue / PR কাজ চলছে…"
+                    "run_command" -> if (workspaceMutatedInRun || AgentVerificationHelper.isVerificationCommand(stepMeta.commandOrDetail)) {
+                        "ধাপ ৭/১০ (Run Tests): বিল্ড ও টেস্ট চলছে…"
+                    } else {
+                        "টার্মিনাল কমান্ড চলছে…"
+                    }
+                    else -> "ধাপ $stepNum: টুল চলছে (${call.name})…"
+                }
+                advancePipeline(activeStage = toolStage, note = runningStatus)
+
+                val stepId = "${call.id}_${activitySteps.size}"
+                val activeStep = AgentActivityStep(
+                    id = stepId,
+                    toolName = call.name,
+                    title = stepMeta.initialTitle,
+                    targetFile = stepMeta.targetFile,
+                    folderPath = stepMeta.folderPath,
+                    commandOrDetail = stepMeta.commandOrDetail,
+                    output = "",
+                    status = ActivityStepStatus.RUNNING,
+                    timestamp = System.currentTimeMillis()
+                )
+                val stepListIdx = activitySteps.size
+                activitySteps.add(activeStep)
+                upsertActivityGroup()
+
+                updateState(sessionId) {
+                    it.copy(statusText = runningStatus, feedItems = feed.toList())
+                }
+                notificationSyncCallback?.invoke()
+
+                val liveOutputBuf = StringBuilder()
+                val liveLock = Any()
+                var lastStreamFlushMs = 0L
+
+                val exec = WorkspaceTools.executeTool(
+                    context = appContext,
+                    folderPath = folderPath,
+                    folderUri = folderUri,
+                    toolName = call.name,
+                    argumentsJson = call.argumentsJson,
+                    onOutputLine = { line ->
+                        if (!stopFlag.get()) {
+                            var shouldEmit = false
+                            val snapshotText: String = synchronized(liveLock) {
+                                if (liveOutputBuf.length > 24_000) {
+                                    liveOutputBuf.delete(0, liveOutputBuf.length - 12_000)
+                                }
+                                liveOutputBuf.appendLine(line)
+                                val now = System.currentTimeMillis()
+                                if (now - lastStreamFlushMs >= 200L) {
+                                    lastStreamFlushMs = now
+                                    shouldEmit = true
+                                    liveOutputBuf.toString().takeLast(12_000)
+                                } else {
+                                    ""
+                                }
+                            }
+                            if (shouldEmit && stepListIdx in activitySteps.indices) {
+                                synchronized(activitySteps) {
+                                    activitySteps[stepListIdx] = activitySteps[stepListIdx].copy(output = snapshotText)
+                                    upsertActivityGroup()
+                                }
+                                updateState(sessionId) { st ->
+                                    st.copy(statusText = runningStatus, feedItems = feed.toList())
+                                }
+                            }
+                        }
+                    }
+                )
+                if (call.name in setOf("write_file", "edit_file", "delete_file", "create_folder") && exec.success) {
+                    workspaceMutated = true
+                    workspaceMutatedInRun = true
+                    ranVerificationSinceLastMutation = false
+                    lastVerificationFailed = false
+                    val targetRel = runCatching {
+                        gson.fromJson(call.argumentsJson, JsonObject::class.java)
+                            ?.get("path")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                    }.getOrNull()
+                    if (!targetRel.isNullOrBlank()) {
+                        mutatedFilesInRun.add(targetRel)
+                    }
+                    advancePipeline(
+                        activeStage = AgentStage.EXECUTE_PLAN,
+                        markCompleted = setOf(
+                            AgentStage.INSPECT_PROJECT,
+                            AgentStage.CREATE_PLAN
+                        ),
+                        note = "কোড ও ফাইল আপডেট সম্পন্ন (${mutatedFilesInRun.size}টি ফাইল)"
+                    )
+                } else if (call.name == "run_command") {
+                    val cmdText = runCatching {
+                        gson.fromJson(call.argumentsJson, JsonObject::class.java)
+                            ?.get("command")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                    }.getOrNull().orEmpty()
+                    val isVerifyCmd = workspaceMutatedInRun || AgentVerificationHelper.isVerificationCommand(cmdText)
+                    if (exec.success) {
+                        workspaceMutated = true
+                        if (isVerifyCmd) {
+                            testRecordsInRun.add(TestExecutionRecord(command = cmdText.take(80), passed = true, exitDetail = "exit 0"))
+                            lastVerificationFailed = false
+                        }
+                        if (workspaceMutatedInRun) {
+                            ranVerificationSinceLastMutation = true
+                            advancePipeline(
+                                activeStage = AgentStage.VERIFY_COMPLETION,
+                                markCompleted = setOf(AgentStage.EXECUTE_PLAN, AgentStage.RUN_TESTS),
+                                note = "টেস্ট সফল (exit 0) — ফলাফল যাচাই করছে"
+                            )
+                        }
+                    } else {
+                        if (isVerifyCmd) {
+                            testRecordsInRun.add(TestExecutionRecord(command = cmdText.take(80), passed = false, exitDetail = exec.summaryTitle))
+                            lastVerificationFailed = true
+                            selfCorrectionCount++
+                            advancePipeline(
+                                activeStage = AgentStage.SELF_CORRECTION,
+                                note = "ত্রুটি পাওয়া গেছে — Self-Correction #$selfCorrectionCount চালু হচ্ছে"
+                            )
+                        }
+                        if (workspaceMutatedInRun) {
+                            ranVerificationSinceLastMutation = false
+                        }
+                    }
+                }
+                if (call.name == "todo_write" && exec.success) {
+                    val parsedTodos = WorkspaceTools.parseTodoItemsFromArgs(call.argumentsJson)
+                    latestTodos = parsedTodos
+                    updateState(sessionId) { it.copy(todos = parsedTodos) }
+                    val nextStage = if (parsedTodos.isNotEmpty() && parsedTodos.all { it.status == "completed" }) {
+                        AgentStage.VERIFY_COMPLETION
+                    } else {
+                        AgentStage.EXECUTE_PLAN
+                    }
+                    advancePipeline(
+                        activeStage = nextStage,
+                        markCompleted = setOf(AgentStage.INSPECT_PROJECT, AgentStage.CREATE_PLAN),
+                        note = "ধাপের পরিকল্পনা প্রস্তুত (${parsedTodos.size}টি টাস্ক)"
+                    )
+                }
+                val liveCollected = synchronized(liveLock) { liveOutputBuf.toString().takeLast(12_000) }
+                val finalOutputText = when {
+                    exec.outputForModel.isNotBlank() -> exec.outputForModel.take(12_000)
+                    liveCollected.isNotBlank() -> liveCollected
+                    else -> "(কোনো আউটপুট নেই)"
+                }
+                if (stepListIdx in activitySteps.indices) {
+                    synchronized(activitySteps) {
+                        activitySteps[stepListIdx] = activitySteps[stepListIdx].copy(
+                            title = exec.summaryTitle,
+                            output = finalOutputText,
+                            status = if (exec.success) ActivityStepStatus.DONE else ActivityStepStatus.FAILED
+                        )
+                        upsertActivityGroup()
+                    }
+                }
+                updateState(sessionId) {
+                    it.copy(statusText = runningStatus, feedItems = feed.toList())
+                }
+
+                memory = updateMemoryWithTool(memory, call, exec, providerId, model)
+
+                if (!call.isInlineFallback) {
+                    workingMessages.add(
+                        ChatMessage(
+                            role = "tool",
+                            content = exec.outputForModel,
+                            toolCallId = call.id
+                        )
+                    )
+                } else {
+                    workingMessages.add(
+                        ChatMessage(
+                            role = "user",
+                            content = "<tool_result name=\"${call.name}\">\n${exec.outputForModel}\n</tool_result>"
+                        )
+                    )
+                }
+            }
+
+            val updatedWs = if (workspaceMutated) {
+                WorkspaceTools.diagnoseWorkspace(appContext, folderPath, folderUri, folderName)
+            } else null
+            syncAndPersist(newWorkspaceStatus = updatedWs, mem = memory)
+        }
+
+        if (!completedNormally && !stopFlag.get()) {
+            feed.add(
+                FeedItem(
+                    kind = FeedKind.SYSTEM,
+                    text = "এজেন্ট টুল স্টেপ লিমিটে পৌঁছেছে। নিচের 'চালিয়ে যান' বাটনে চাপ দিলে এখান থেকেই বাকি কাজ সম্পন্ন করবে।"
+                )
+            )
+            memory = memory.copy(
+                status = "PAUSED_BY_USER",
+                lastError = "Reached step limit ($maxAgentSteps)",
+                lastProviderId = providerId,
+                lastModelId = model,
+                updatedAt = System.currentTimeMillis()
+            )
+            syncAndPersist(mem = memory)
+        }
+    }
+
+    private fun valUnfinishedPrompt(todos: List<ClaudeTodoItem>): String {
+        val pending = todos.filter { it.status != "completed" }.joinToString("; ") { it.content }
+        return "[AUTO-CONTINUE] Keep working continuously! You still have unfinished plan steps in `todo_write`: $pending. Execute the next required tool NOW without stopping, mark completed items via `todo_write`, verify all files via `run_command`, and deliver your final `:::review` box only after every step passes cleanly."
+    }
+
+    private fun updateMemoryWithTool(
+        current: AgentMemory,
+        call: AgentToolCall,
+        exec: ToolExecutionResult,
+        providerId: String,
+        model: String
+    ): AgentMemory {
+        val targetPath = runCatching {
+            val obj = gson.fromJson(call.argumentsJson, JsonObject::class.java)
+            obj?.get("path")?.takeIf { !it.isJsonNull }?.asString
+                ?: obj?.get("command")?.takeIf { !it.isJsonNull }?.asString
+                ?: obj?.get("query")?.takeIf { !it.isJsonNull }?.asString
+        }.getOrNull().orEmpty()
+
+        val stepEntry = if (targetPath.isNotBlank()) {
+            "${call.name}(${targetPath.take(60)}) -> ${exec.summaryTitle}"
+        } else {
+            "${call.name} -> ${exec.summaryTitle}"
+        }
+        val nextSteps = (current.completedSteps + stepEntry).takeLast(25)
+
+        val nextModified = if (call.name in setOf("write_file", "edit_file", "delete_file", "github_write_file", "github_delete_file") && exec.success && targetPath.isNotBlank()) {
+            (current.modifiedFiles + targetPath).distinct().takeLast(25)
+        } else {
+            current.modifiedFiles
+        }
+
+        val findingSnippet = exec.outputForModel.lineSequence().take(6).joinToString(" | ").take(260)
+        val nextFindings = if (findingSnippet.isNotBlank() && call.name in setOf(
+                "read_file", "search_files", "glob_files", "read_skill", "run_command",
+                "github_read_file", "github_list_files", "github_list_repos", "github_search_code", "github_list_commits_branches"
+            )
+        ) {
+            (current.workingFindings + "${call.name}($targetPath): $findingSnippet").takeLast(8)
+        } else {
+            current.workingFindings
+        }
+
+        return current.copy(
+            completedSteps = nextSteps,
+            modifiedFiles = nextModified,
+            workingFindings = nextFindings,
+            lastProviderId = providerId,
+            lastModelId = model,
+            updatedAt = System.currentTimeMillis()
+        )
+    }
+
+    private suspend fun buildConversationMessages(
+        appContext: Context,
+        systemPrompt: String,
+        feed: List<FeedItem>,
+        latestAttachments: List<ChatAttachment>
+    ): List<ChatMessage> = withContext(Dispatchers.IO) {
+        val msgs = mutableListOf(ChatMessage("system", systemPrompt))
+        val relevant = feed.filter {
+            it.kind == FeedKind.USER ||
+                it.kind == FeedKind.ANSWER ||
+                it.kind == FeedKind.FILE ||
+                it.kind == FeedKind.COMMAND ||
+                it.kind == FeedKind.ACTIVITY
+        }
+
+        val userImageIndices = relevant.indices.reversed().filter { idx ->
+            relevant[idx].kind == FeedKind.USER && relevant[idx].attachments.any { it.isImage }
+        }.take(2).toSet()
+        val lastUserIdx = relevant.indexOfLast { it.kind == FeedKind.USER }
+
+        val toolLogBuffer = mutableListOf<String>()
+        fun flushToolLogs() {
+            if (toolLogBuffer.isNotEmpty()) {
+                msgs.add(
+                    ChatMessage(
+                        role = "assistant",
+                        content = "[Completed Workspace Actions]\n" + toolLogBuffer.joinToString("\n") { "• $it" }
+                    )
+                )
+                toolLogBuffer.clear()
+            }
+        }
+
+        relevant.forEachIndexed { idx, item ->
+            when (item.kind) {
+                FeedKind.FILE, FeedKind.COMMAND -> {
+                    toolLogBuffer.add(item.text)
+                }
+                FeedKind.ACTIVITY -> {
+                    val acts = item.safeActivities()
+                    if (acts.isNotEmpty()) {
+                        acts.forEach { st -> toolLogBuffer.add(st.title) }
+                    } else if (item.text.isNotBlank()) {
+                        toolLogBuffer.add(item.text)
+                    }
+                }
+                FeedKind.USER -> {
+                    flushToolLogs()
+                    val isLatestUser = idx == lastUserIdx
+                    val msgAtts = when {
+                        isLatestUser && latestAttachments.isNotEmpty() -> latestAttachments
+                        item.attachments.isNotEmpty() ->
+                            resolveFeedAttachments(appContext, item.attachments, includeImages = idx in userImageIndices)
+                        else -> emptyList()
+                    }
+                    msgs.add(
+                        ChatMessage(
+                            role = "user",
+                            content = item.text,
+                            attachments = msgAtts
+                        )
+                    )
+                }
+                FeedKind.ANSWER -> {
+                    flushToolLogs()
+                    msgs.add(ChatMessage(role = "assistant", content = item.text))
+                }
+                else -> {}
+            }
+        }
+        flushToolLogs()
+        msgs
+    }
+
+    private fun resolveFeedAttachments(
+        appContext: Context,
+        atts: List<FeedAttachment>,
+        includeImages: Boolean
+    ): List<ChatAttachment> = atts.mapNotNull { att ->
+        if (att.isImage) {
+            if (!includeImages) return@mapNotNull null
+            val (b64, effectiveMime) = WorkspaceTools.readImageAsVisionData(
+                appContext, att.pathOrUri, att.mimeType
+            )
+            ChatAttachment(
+                name = att.name,
+                mimeType = effectiveMime,
+                isImage = true,
+                base64Data = b64
+            )
+        } else {
+            val bytes = runCatching {
+                if (att.pathOrUri.startsWith("content://")) {
+                    appContext.contentResolver.openInputStream(Uri.parse(att.pathOrUri))?.use { it.readBytes() }
+                } else {
+                    File(att.pathOrUri).takeIf { it.exists() && it.canRead() }?.readBytes()
+                }
+            }.getOrNull()
+            val text = bytes?.let {
+                val slice = if (it.size > 30_000) it.copyOf(30_000) else it
+                String(slice, Charsets.UTF_8)
+            }
+            ChatAttachment(
+                name = att.name,
+                mimeType = att.mimeType,
+                isImage = false,
+                textContent = text
+            )
+        }
+    }
+
+    private data class ActivityStepMeta(
+        val initialTitle: String,
+        val targetFile: String,
+        val folderPath: String,
+        val commandOrDetail: String
+    )
+
+    private fun extractActivityStepMeta(
+        toolName: String,
+        argumentsJson: String,
+        workspaceFolderName: String
+    ): ActivityStepMeta {
+        val obj = runCatching {
+            if (argumentsJson.isBlank()) null else gson.fromJson(argumentsJson, JsonObject::class.java)
+        }.getOrNull()
+        fun arg(key: String) = obj?.get(key)?.takeIf { !it.isJsonNull }?.asString.orEmpty().trim()
+        val path = arg("path").trim('/')
+        val command = arg("command")
+        val query = arg("query")
+        val pattern = arg("pattern")
+        val skillName = arg("skill_name")
+
+        val folder = when {
+            toolName == "list_files" -> path.ifBlank { workspaceFolderName.ifBlank { "/" } }
+            path.contains('/') -> path.substringBeforeLast('/')
+            else -> workspaceFolderName.ifBlank { "/" }
+        }
+        val file = when (toolName) {
+            "run_command", "list_files", "create_folder", "search_files", "glob_files", "todo_write", "ask_user" -> ""
+            "read_skill" -> skillName
+            else -> path.substringAfterLast('/')
+        }
+        val detail = when (toolName) {
+            "run_command" -> if (command.isNotBlank()) "$ $command" else "run_command"
+            "create_folder" -> if (path.isNotBlank()) "mkdir -p $path" else "create_folder"
+            "search_files" -> if (query.isNotBlank()) "Query: \"$query\"" else path
+            "glob_files" -> if (pattern.isNotBlank()) "Glob: $pattern" else path
+            "read_skill" -> if (skillName.isNotBlank()) "Skill: $skillName" else "read_skill"
+            "todo_write" -> "Claude Code Task Checklist"
+            "ask_user" -> arg("question").take(80)
+            else -> path.ifBlank { workspaceFolderName.ifBlank { "/" } }
+        }
+        val repoArg = arg("repo")
+        val title = when (toolName) {
+            "run_command" -> "$ ${command.take(72)}"
+            "read_file" -> "Reading ${file.ifBlank { path }}"
+            "edit_file" -> "Patching ${file.ifBlank { path }}"
+            "write_file" -> "Editing ${file.ifBlank { path }}"
+            "create_folder" -> "Creating folder ${path.ifBlank { "/" }}"
+            "delete_file" -> "Deleting ${file.ifBlank { path }}"
+            "list_files" -> "Listing ${folder.ifBlank { "/" }}"
+            "glob_files" -> "Glob \"$pattern\""
+            "search_files" -> "Searching \"$query\""
+            "read_skill" -> "Loading skill $skillName"
+            "todo_write" -> "Updating task checklist"
+            "ask_user" -> "Question: ${arg("question").take(48)}"
+            "github_list_repos" -> "GitHub: Listing repositories"
+            "github_list_files" -> "GitHub: Listing ${path.ifBlank { repoArg.ifBlank { "repo" } }}"
+            "github_read_file" -> "GitHub: Reading ${file.ifBlank { path }}"
+            "github_search_code" -> "GitHub: Searching \"$query\""
+            "github_write_file" -> "GitHub: Committing ${file.ifBlank { path }}"
+            "github_delete_file" -> "GitHub: Deleting ${file.ifBlank { path }}"
+            "github_list_commits_branches" -> "GitHub: Commits & branches"
+            "github_create_branch" -> "GitHub: Creating branch ${arg("new_branch")}"
+            "github_issues_prs" -> "GitHub: Issues & PRs"
+            else -> "Running $toolName"
+        }
+        return ActivityStepMeta(
+            initialTitle = title,
+            targetFile = file,
+            folderPath = folder,
+            commandOrDetail = detail
+        )
+    }
+
+    internal fun formatConsolidatedActivityTitle(steps: List<AgentActivityStep>): String =
+        com.ayan.agent.data.formatConsolidatedActivityTitle(steps)
+
+    internal fun extractThinkingAndVisibleText(
+        rawText: String,
+        apiThinking: String
+    ): Pair<String, String> {
+        val thinkParts = mutableListOf<String>()
+        val cleanApiThink = apiThinking.trim()
+        if (cleanApiThink.isNotEmpty()) thinkParts.add(cleanApiThink)
+
+        if (!rawText.contains("<think>", ignoreCase = true) &&
+            !rawText.contains("<thinking>", ignoreCase = true)
+        ) {
+            return thinkParts.joinToString("\n\n") to rawText
+        }
+
+        val visible = StringBuilder()
+        var i = 0
+        val len = rawText.length
+        while (i < len) {
+            val openThink = rawText.indexOf("<think>", i, ignoreCase = true)
+            val openThinking = rawText.indexOf("<thinking>", i, ignoreCase = true)
+            val openIdx = when {
+                openThink >= 0 && openThinking >= 0 -> minOf(openThink, openThinking)
+                openThink >= 0 -> openThink
+                else -> openThinking
+            }
+            if (openIdx < 0) {
+                visible.append(rawText, i, len)
+                break
+            }
+            if (openIdx > i) {
+                visible.append(rawText, i, openIdx)
+            }
+            val isLongTag = rawText.regionMatches(openIdx, "<thinking>", 0, 10, ignoreCase = true)
+            val openLen = if (isLongTag) 10 else 7
+            val closeTag = if (isLongTag) "</thinking>" else "</think>"
+            val closeIdx = rawText.indexOf(closeTag, openIdx + openLen, ignoreCase = true)
+            if (closeIdx < 0) {
+                val unclosed = rawText.substring(openIdx + openLen).trim()
+                if (unclosed.isNotEmpty()) thinkParts.add(unclosed)
+                break
+            } else {
+                val block = rawText.substring(openIdx + openLen, closeIdx).trim()
+                if (block.isNotEmpty()) thinkParts.add(block)
+                i = closeIdx + closeTag.length
+            }
+        }
+        return thinkParts.joinToString("\n\n") to visible.toString().trimStart('\n')
+    }
+
+    private val noiseBracketLineRegex = Regex("^\\[(?:Processing your request|Working on it|Thinking|Completed Workspace Actions)[^\\]]*\\]$", RegexOption.IGNORE_CASE)
+    private val isolatedLatexSpamLineRegex = Regex("^(?:\\\\\\[|\\\\\\]|\\\\\\(|\\\\\\)|\\[\\s*\\]|\\(\\s*\\)|\\$\\$)$")
+    private val inlineLatexSpamRegex = Regex("(?:\\\\[\\[\\]()])(?:\\s*\\\\[\\[\\]()]){3,}")
+    private val brokenBengaliMatraSpaceRegex = Regex("([\\u0985-\\u09B9\\u09DC-\\u09DF\\u0981-\\u0983])[ \\t]+([\\u09BE-\\u09CC\\u09CD\\u09D7]+)")
+    private val strayBanglaCombiningStartRegex = Regex("(^|\\s)([\\u09BE-\\u09CC\\u09CD\\u09D7])")
+    private val arabicSlipRegex = Regex("[\\u0600-\\u06FF\\u0750-\\u077F\\u08A0-\\u08FF]+(?:\\s*[\\u0981-\\u0983\\u09BC\\u09BE-\\u09CD\\u09D7]+)*")
+    private val cjkSlipRegex = Regex("[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\u3040-\\u30FF\\uAC00-\\uD7AF]+(?:\\s*[\\u0981-\\u0983\\u09BC\\u09BE-\\u09CD\\u09D7]+)*")
+    private val cyrillicSlipRegex = Regex("[\\u0400-\\u04FF]+(?:\\s*[\\u0981-\\u0983\\u09BC\\u09BE-\\u09CD\\u09D7]+)*")
+    private val devanagariSlipRegex = Regex("[\\u0900-\\u0963\\u0966-\\u097F]+(?:\\s*[\\u0981-\\u0983\\u09BC\\u09BE-\\u09CD\\u09D7]+)*")
+    private val midLineMultiSpaceRegex = Regex("(?<=\\S) {2,}(?=\\S)")
+    private val spaceBeforePunctRegex = Regex(" +([।,.!?;:])")
+
+    private fun Char.isArabicScriptChar(): Boolean =
+        this in '\u0600'..'\u06FF' || this in '\u0750'..'\u077F' || this in '\u08A0'..'\u08FF'
+
+    private fun Char.isCjkOrHangulChar(): Boolean =
+        this in '\u4E00'..'\u9FFF' || this in '\u3400'..'\u4DBF' ||
+            this in '\u3040'..'\u30FF' || this in '\uAC00'..'\uD7AF'
+
+    private fun Char.isCyrillicScriptChar(): Boolean = this in '\u0400'..'\u04FF'
+
+    private fun Char.isDevanagariScriptChar(): Boolean =
+        this in '\u0900'..'\u0963' || this in '\u0966'..'\u097F'
+
+    private fun Char.isBengaliConsonantChar(): Boolean =
+        this in '\u0995'..'\u09B9' || this in '\u09DC'..'\u09DF' || this in '\u09F0'..'\u09F1'
+
+    private fun Char.isBengaliMatraChar(): Boolean =
+        this in '\u09BE'..'\u09CC' || this == '\u09D7'
+
+    private fun Char.isBengaliPostSignChar(): Boolean =
+        this in '\u0981'..'\u0983'
+
+    private fun Char.isBengaliCombiningChar(): Boolean =
+        isBengaliMatraChar() || this == '\u09CD' || this == '\u09BC' || isBengaliPostSignChar()
+
+    internal fun sanitizeVisibleModelText(raw: String, allowScriptsFromPrompt: String = ""): String {
+        if (raw.isBlank()) return ""
+        val noReplacement = raw.replace("\uFFFD", "").replace("\u25CC", "")
+        val stripArabic = allowScriptsFromPrompt.none { it.isArabicScriptChar() }
+        val stripCjk = allowScriptsFromPrompt.none { it.isCjkOrHangulChar() }
+        val stripCyrillic = allowScriptsFromPrompt.none { it.isCyrillicScriptChar() }
+        val stripDevanagari = allowScriptsFromPrompt.none { it.isDevanagariScriptChar() }
+
+        val lines = noReplacement.lines()
+        val kept = ArrayList<String>(lines.size)
+        var inCodeFence = false
+        for (line in lines) {
+            val t = line.trim()
+            if (t.startsWith("```")) {
+                inCodeFence = !inCodeFence
+                kept.add(line)
+                continue
+            }
+            if (!inCodeFence) {
+                if (t == "<tool_call>" || t == "</tool_call>" ||
+                    isolatedLatexSpamLineRegex.matches(t) ||
+                    noiseBracketLineRegex.matches(t)
+                ) {
+                    continue
+                }
+            }
+            var cleanedLine = line.replace("</tool_call>", "").replace("<tool_call>", "")
+            if (!inCodeFence) {
+                cleanedLine = inlineLatexSpamRegex.replace(cleanedLine, "")
+                val needsProseSanitize = cleanedLine.any { ch ->
+                    ch.isBengaliCombiningChar() ||
+                        (stripArabic && ch.isArabicScriptChar()) ||
+                        (stripCjk && ch.isCjkOrHangulChar()) ||
+                        (stripCyrillic && ch.isCyrillicScriptChar()) ||
+                        (stripDevanagari && ch.isDevanagariScriptChar())
+                }
+                if (needsProseSanitize) {
+                    cleanedLine = sanitizeProseLineOutsideInlineCode(
+                        line = cleanedLine,
+                        stripArabic = stripArabic,
+                        stripCjk = stripCjk,
+                        stripCyrillic = stripCyrillic,
+                        stripDevanagari = stripDevanagari
+                    )
+                }
+            }
+            kept.add(cleanedLine)
+        }
+        val joined = kept.joinToString("\n")
+        return joined.replace(Regex("\n{3,}"), "\n\n").trim()
+    }
+
+    private fun sanitizeProseLineOutsideInlineCode(
+        line: String,
+        stripArabic: Boolean,
+        stripCjk: Boolean,
+        stripCyrillic: Boolean,
+        stripDevanagari: Boolean
+    ): String {
+        if (!line.contains('`')) {
+            return cleanBengaliAndScriptProse(line, stripArabic, stripCjk, stripCyrillic, stripDevanagari)
+        }
+        val out = StringBuilder(line.length)
+        var i = 0
+        while (i < line.length) {
+            val tickStart = line.indexOf('`', i)
+            if (tickStart < 0) {
+                out.append(
+                    cleanBengaliAndScriptProse(
+                        line.substring(i),
+                        stripArabic,
+                        stripCjk,
+                        stripCyrillic,
+                        stripDevanagari
+                    )
+                )
+                break
+            }
+            if (tickStart > i) {
+                out.append(
+                    cleanBengaliAndScriptProse(
+                        line.substring(i, tickStart),
+                        stripArabic,
+                        stripCjk,
+                        stripCyrillic,
+                        stripDevanagari
+                    )
+                )
+            }
+            val tickEnd = line.indexOf('`', tickStart + 1)
+            if (tickEnd < 0) {
+                out.append(line, tickStart, line.length)
+                break
+            }
+            out.append(line, tickStart, tickEnd + 1)
+            i = tickEnd + 1
+        }
+        return out.toString()
+    }
+
+    private fun cleanBengaliAndScriptProse(
+        prose: String,
+        stripArabic: Boolean,
+        stripCjk: Boolean,
+        stripCyrillic: Boolean,
+        stripDevanagari: Boolean
+    ): String {
+        var s = prose
+        if (stripArabic && s.any { it.isArabicScriptChar() }) {
+            s = arabicSlipRegex.replace(s, "")
+        }
+        if (stripCjk && s.any { it.isCjkOrHangulChar() }) {
+            s = cjkSlipRegex.replace(s, "")
+        }
+        if (stripCyrillic && s.any { it.isCyrillicScriptChar() }) {
+            s = cyrillicSlipRegex.replace(s, "")
+        }
+        if (stripDevanagari && s.any { it.isDevanagariScriptChar() }) {
+            s = devanagariSlipRegex.replace(s, "")
+        }
+        s = brokenBengaliMatraSpaceRegex.replace(s, "$1$2")
+        s = strayBanglaCombiningStartRegex.replace(s, "$1")
+        s = stripOrphanedBengaliCombiningMarks(s)
+        s = midLineMultiSpaceRegex.replace(s, " ")
+        s = spaceBeforePunctRegex.replace(s, "$1")
+        return s
+    }
+
+    private fun stripOrphanedBengaliCombiningMarks(text: String): String {
+        if (text.none { it.isBengaliCombiningChar() }) return text
+        // Track syllable role: 0=NONE, 1=CONSONANT, 2=VIRAMA, 3=VOWEL_E, 4=MATRA_OR_VOWEL, 5=SIGN
+        var role = 0
+        val out = StringBuilder(text.length)
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            val ch = text[i]
+            when {
+                ch == '\u200D' || ch == '\u200C' -> {
+                    out.append(ch)
+                }
+                ch.isBengaliConsonantChar() -> {
+                    out.append(ch)
+                    role = 1
+                }
+                ch in '\u0985'..'\u0994' || ch == '\u09CE' -> {
+                    out.append(ch)
+                    role = 4
+                }
+                ch == '\u09BC' -> { // Nukta only follows a consonant
+                    if (role == 1) {
+                        out.append(ch)
+                    }
+                }
+                ch == '\u09CD' -> { // Virama only follows a consonant
+                    if (role == 1) {
+                        out.append(ch)
+                        role = 2
+                    } else if (i + 1 < n && text[i + 1] == '\u09AF') {
+                        // Drop orphaned ya-phala corruption fragment (e.g. "পূর্বে ◌্যু")
+                        i += 2
+                        while (i < n && text[i].isBengaliCombiningChar()) {
+                            i++
+                        }
+                        continue
+                    }
+                }
+                ch.isBengaliMatraChar() -> {
+                    val valid = role == 1 || (role == 3 && (ch == '\u09BE' || ch == '\u09D7'))
+                    if (valid) {
+                        out.append(ch)
+                        role = if (ch == '\u09C7') 3 else 4
+                    }
+                }
+                ch.isBengaliPostSignChar() -> {
+                    if (role == 1 || role == 3 || role == 4) {
+                        out.append(ch)
+                        role = 5
+                    }
+                }
+                else -> {
+                    out.append(ch)
+                    role = 0
+                }
+            }
+            i++
+        }
+        return out.toString()
+    }
+
+    private inline fun updateState(
+        sessionId: String,
+        transform: (SessionAgentState) -> SessionAgentState
+    ) {
+        _states.update { map ->
+            val current = map[sessionId] ?: SessionAgentState(sessionId)
+            map + (sessionId to transform(current))
+        }
+    }
+}

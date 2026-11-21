@@ -1,0 +1,8 @@
+{
+  "name": "Ayan Agent kooopppp",
+  "description": "AI developer agent for Android with multi-provider chat, code editor, terminal, and runtime setup.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
