@@ -2,14 +2,18 @@ package com.ayan.agent.data
 
 import android.content.Context
 import android.net.Uri
+import com.ayan.agent.codec.AudioCodecBridge
 import com.ayan.agent.data.provider.AnthropicClient
 import com.ayan.agent.data.provider.ApiKeyPool
 import com.ayan.agent.data.provider.ApiLimitException
+import com.ayan.agent.data.provider.BaUnlimitedClient
 import com.ayan.agent.data.provider.BuiltInProviders
 import com.ayan.agent.data.provider.ChatAttachment
 import com.ayan.agent.data.provider.ChatMessage
 import com.ayan.agent.data.provider.ChatTurnResult
+import com.ayan.agent.data.provider.NetworkResilience
 import com.ayan.agent.data.provider.OpenAiCompatibleClient
+import com.ayan.agent.data.provider.evictIdleHttpConnections
 import com.ayan.agent.data.provider.isLimitError
 import com.ayan.agent.data.provider.isTransientServerError
 import com.ayan.agent.data.provider.parseProviderErrorMessage
@@ -75,6 +79,17 @@ data class TransientNotice(
     val message: String
 )
 
+data class ApiLimitWarningState(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String,
+    val summary: String,
+    val rawServerResponse: String = "",
+    val providerName: String = "",
+    val modelId: String = "",
+    val httpCode: Int? = null,
+    val rotatedKeysCount: Int = 0
+)
+
 data class SessionAgentState(
     val sessionId: String,
     val busy: Boolean = false,
@@ -88,6 +103,7 @@ data class SessionAgentState(
     val workspaceStatus: WorkspaceAccessStatus? = null,
     val activeModelLabel: String = "",
     val transientNotice: TransientNotice? = null,
+    val apiLimitWarning: ApiLimitWarningState? = null,
     val todos: List<ClaudeTodoItem> = emptyList(),
     val activeSkills: List<String> = emptyList(),
     val hasClaudeMd: Boolean = false,
@@ -174,6 +190,10 @@ object AgentExecutionManager {
         updateState(sessionId) { st ->
             if (st.transientNotice?.id == noticeId) st.copy(transientNotice = null) else st
         }
+    }
+
+    fun dismissApiLimitWarning(sessionId: String) {
+        updateState(sessionId) { it.copy(apiLimitWarning = null) }
     }
 
     internal fun showOneShotTransientNotice(
@@ -288,6 +308,7 @@ object AgentExecutionManager {
                 pendingApproval = null,
                 pendingQuestion = null,
                 streamingPreview = null,
+                apiLimitWarning = null,
                 pipeline = AgentPipelineSnapshot(
                     intent = AgentIntent.CODING_TASK,
                     activeStage = AgentStage.RECEIVE_REQUEST,
@@ -415,8 +436,42 @@ object AgentExecutionManager {
 
         updateState(sessionId) { it.copy(activeModelLabel = model) }
 
+        if (providerId == "ba_unlimited" && !settingsStore.baUnlimitedUnlocked.first()) {
+            val warningMsg = "BA UNLIMITED লক করা আছে। Settings বা Provider মেনু থেকে পাসওয়ার্ড দিয়ে আনলক করুন অথবা অন্য মডেল নির্বাচন করুন।"
+            updateState(sessionId) {
+                it.copy(
+                    apiLimitWarning = ApiLimitWarningState(
+                        title = "BA UNLIMITED আনলক প্রয়োজন",
+                        summary = warningMsg,
+                        providerName = config?.name ?: providerId,
+                        modelId = model
+                    )
+                )
+            }
+            memory = memory.copy(
+                status = "INTERRUPTED_ERROR",
+                lastError = "BA UNLIMITED locked",
+                lastProviderId = providerId,
+                lastModelId = model,
+                updatedAt = System.currentTimeMillis()
+            )
+            syncAndPersist(mem = memory)
+            return
+        }
+
         if (config?.requiresApiKey != false && !pool.hasKeys()) {
-            feed.add(FeedItem(FeedKind.SYSTEM, "Settings-এ $providerId-এর API key যোগ করুন, তারপর আবার চেষ্টা করুন।"))
+            val providerTitle = config?.name ?: providerId
+            val warningMsg = "Settings-এ $providerTitle-এর API key যোগ করুন, তারপর আবার চেষ্টা করুন অথবা অন্য প্রোভাইডার নির্বাচন করুন।"
+            updateState(sessionId) {
+                it.copy(
+                    apiLimitWarning = ApiLimitWarningState(
+                        title = "API Key পাওয়া যায়নি",
+                        summary = warningMsg,
+                        providerName = providerTitle,
+                        modelId = model
+                    )
+                )
+            }
             memory = memory.copy(
                 status = "INTERRUPTED_ERROR",
                 lastError = "API key missing for $providerId",
@@ -477,15 +532,20 @@ object AgentExecutionManager {
             return lastUniqueStamp
         }
 
-        val activitySteps = mutableListOf<AgentActivityStep>()
-        var activityFeedIdx = -1
-        var activityGroupStamp = nextStamp()
-
-        fun sealCurrentActivityPhase() {
-            if (activitySteps.isNotEmpty() || activityFeedIdx != -1) {
-                activitySteps.clear()
-                activityFeedIdx = -1
-                activityGroupStamp = nextStamp()
+        fun upsertSingleCommandStep(cmdStamp: Long, step: AgentActivityStep) {
+            val item = FeedItem(
+                kind = FeedKind.ACTIVITY,
+                text = step.title,
+                activities = listOf(step),
+                timestamp = cmdStamp
+            )
+            synchronized(feed) {
+                val existingIdx = feed.indexOfFirst { it.kind == FeedKind.ACTIVITY && it.timestamp == cmdStamp }
+                if (existingIdx >= 0) {
+                    feed[existingIdx] = item
+                } else {
+                    feed.add(item)
+                }
             }
         }
 
@@ -550,11 +610,14 @@ object AgentExecutionManager {
             }
 
             val matchedIds = readTermuxSkills.map { it.first.name }
-            activitySteps.add(
-                AgentActivityStep(
-                    id = "skills_discover_${System.currentTimeMillis()}",
+            val skillStamp = nextStamp()
+            upsertSingleCommandStep(
+                cmdStamp = skillStamp,
+                step = AgentActivityStep(
+                    id = "skills_discover_$skillStamp",
                     toolName = "read_skill",
-                    title = "Termux Skill Repo: ${readTermuxSkills.size}টি স্কিল পড়া হয়েছে",
+                    title = "Skill Repo: ${readTermuxSkills.size}টি প্রাসঙ্গিক স্কিল লোড",
+                    purpose = "ব্যবহারকারীর কাজের ধরন অনুযায়ী সঠিক ওয়ার্কফ্লো ও স্কিল গাইডলাইন পড়া হয়েছে",
                     folderPath = skillsDir?.absolutePath ?: (folderName ?: "/"),
                     commandOrDetail = "Matched: ${matchedIds.joinToString(", ")}",
                     output = buildString {
@@ -569,7 +632,8 @@ object AgentExecutionManager {
                             appendLine("\nSkill Repository: ${skillsDir.absolutePath}")
                         }
                     }.trim(),
-                    status = ActivityStepStatus.DONE
+                    status = ActivityStepStatus.DONE,
+                    timestamp = skillStamp
                 )
             )
 
@@ -620,7 +684,7 @@ object AgentExecutionManager {
 
         val baseTools = when {
             !promptBundle.isSubstantiveTask -> emptyList()
-            wsStatus.isReadable -> WorkspaceTools.agentToolSpecs
+            wsStatus.isReadable -> WorkspaceTools.fullAgentToolSpecs
             else -> WorkspaceTools.noWorkspaceToolSpecs
         }
         val activeTools = if (promptBundle.isSubstantiveTask && githubConnected) {
@@ -629,11 +693,13 @@ object AgentExecutionManager {
             baseTools
         }
         val fallbackOn = settingsStore.multiKeyFallback.first()
+        val effort = settingsStore.agentEffort.first()
 
-        val maxAgentSteps = 45
+        val maxAgentSteps = effort.maxSteps
         var completedNormally = false
         var consecutiveStallNudges = 0
         var totalStallNudges = 0
+        var thinkingOnlyNudges = 0
         var latestTodos = emptyList<ClaudeTodoItem>()
         var workspaceMutatedInRun = false
         var ranVerificationSinceLastMutation = false
@@ -655,39 +721,6 @@ object AgentExecutionManager {
                 detailNote = note ?: pipelineSnapshot.detailNote
             )
             updateState(sessionId) { it.copy(pipeline = pipelineSnapshot) }
-        }
-
-        fun upsertActivityGroup() {
-            if (activitySteps.isEmpty()) return
-            // Never update an older card above a newer ANSWER/USER bubble; start a new phase card at bottom instead
-            if (activityFeedIdx in feed.indices &&
-                feed.drop(activityFeedIdx + 1).any { it.kind == FeedKind.ANSWER || it.kind == FeedKind.USER }
-            ) {
-                val latestStep = activitySteps.lastOrNull()
-                activitySteps.clear()
-                if (latestStep != null) activitySteps.add(latestStep)
-                activityFeedIdx = -1
-                activityGroupStamp = nextStamp()
-            }
-            val snapshot = activitySteps.toList()
-            val item = FeedItem(
-                kind = FeedKind.ACTIVITY,
-                text = formatConsolidatedActivityTitle(snapshot),
-                activities = snapshot,
-                timestamp = activityGroupStamp
-            )
-            if (activityFeedIdx in feed.indices && feed[activityFeedIdx].timestamp == activityGroupStamp) {
-                feed[activityFeedIdx] = item
-            } else {
-                val existingIdx = feed.indexOfFirst { it.kind == FeedKind.ACTIVITY && it.timestamp == activityGroupStamp }
-                if (existingIdx >= 0) {
-                    activityFeedIdx = existingIdx
-                    feed[existingIdx] = item
-                } else {
-                    activityFeedIdx = feed.size
-                    feed.add(item)
-                }
-            }
         }
 
         for (step in 0 until maxAgentSteps) {
@@ -773,6 +806,7 @@ object AgentExecutionManager {
                 }
             }
 
+            var keysRotatedInStep = 0
             while (turnResult == null) {
                 currentCoroutineContext().ensureActive()
                 if (stopFlag.get()) break
@@ -785,6 +819,8 @@ object AgentExecutionManager {
                     streamBuffer.clear()
                     thinkingBuffer.clear()
                 }
+                lastEmittedAnswer = ""
+                lastEmittedThink = ""
                 lastUiFlushMs = 0L
                 streamActive.set(true)
                 try {
@@ -803,14 +839,29 @@ object AgentExecutionManager {
                         }
                     }
 
-                    turnResult = if (config?.needsAnthropicApi == true) {
-                        AnthropicClient().chatAgentTurnStream(
-                            key, model, workingMessages, activeTools, onDelta, onThinkingDelta
-                        )
-                    } else {
-                        OpenAiCompatibleClient(config?.chatBaseUrl() ?: "").chatAgentTurnStream(
-                            key, model, workingMessages, activeTools, onDelta, onThinkingDelta
-                        )
+                    turnResult = when {
+                        providerId == "ba_unlimited" -> {
+                            BaUnlimitedClient.chatAgentTurnStream(
+                                apiKeyOverride = key,
+                                model = model,
+                                messages = workingMessages,
+                                tools = activeTools,
+                                onDelta = onDelta,
+                                onThinkingDelta = onThinkingDelta,
+                                sessionKey = sessionId,
+                                effort = effort
+                            )
+                        }
+                        config?.needsAnthropicApi == true -> {
+                            AnthropicClient().chatAgentTurnStream(
+                                key, model, workingMessages, activeTools, onDelta, onThinkingDelta, effort
+                            )
+                        }
+                        else -> {
+                            OpenAiCompatibleClient(config?.chatBaseUrl() ?: "").chatAgentTurnStream(
+                                key, model, workingMessages, activeTools, onDelta, onThinkingDelta, effort
+                            )
+                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -818,25 +869,28 @@ object AgentExecutionManager {
                     lastError = e
                     when {
                         fallbackOn && isLimitError(e) && pool.rotate() -> {
-                            showOneShotTransientNotice(
-                                sessionId = sessionId,
-                                message = "এপিআই কি লিমিট হয়েছে। পূর্বের সব মেমোরি ও কাজের ধারাবাহিকতা বজায় রেখে পরের এপিআই কি কাজ চালু রাখা হয়েছে।"
-                            )
-                            syncAndPersist(newStatusText = "পরের API key-তে সুইচ করে কাজ চালানো হচ্ছে…")
+                            keysRotatedInStep++
+                            syncAndPersist(newStatusText = "পরের API key দিয়ে কাজ চালানো হচ্ছে…")
                         }
-                        isTransientServerError(e) && transientRetriesUsed < 1 -> {
+                        isTransientServerError(e) && transientRetriesUsed < 4 -> {
                             transientRetriesUsed++
+                            evictIdleHttpConnections()
+                            val backoffMs = (1500L * transientRetriesUsed).coerceAtMost(6000L)
                             updateState(sessionId) {
-                                it.copy(statusText = "সার্ভার রেসপন্স ধীর — পুনরায় চেষ্টা করছে…")
+                                it.copy(statusText = "নেটওয়ার্ক/সার্ভার সংযোগ যাচাই করে পুনরায় চেষ্টা করছে ($transientRetriesUsed/4)…")
                             }
                             notificationSyncCallback?.invoke()
-                            delay(1200L)
+                            if (config?.id != "ollama") {
+                                NetworkResilience.awaitNetworkReady(appContext, maxWaitMs = 35_000L) { waitMsg ->
+                                    updateState(sessionId) { it.copy(statusText = waitMsg) }
+                                    notificationSyncCallback?.invoke()
+                                }
+                            }
+                            delay(backoffMs)
                         }
                         fallbackOn && isTransientServerError(e) && pool.rotate() -> {
-                            showOneShotTransientNotice(
-                                sessionId = sessionId,
-                                message = "সার্ভার সাময়িক সমস্যা। পূর্বের সব মেমোরি ও কাজের ধারাবাহিকতা বজায় রেখে পরের এপিআই কি কাজ চালু রাখা হয়েছে।"
-                            )
+                            keysRotatedInStep++
+                            evictIdleHttpConnections()
                             syncAndPersist(newStatusText = "পরের API key দিয়ে রিকোয়েস্ট পাঠানো হচ্ছে…")
                         }
                         else -> break
@@ -851,14 +905,35 @@ object AgentExecutionManager {
             if (stopFlag.get()) break
 
             if (turnResult == null) {
+                val apiErr = lastError as? ApiLimitException
                 val formattedError = when {
-                    lastError is ApiLimitException -> parseProviderErrorMessage(lastError.code, lastError.body)
+                    apiErr != null -> parseProviderErrorMessage(apiErr.code, apiErr.body)
                     providerId == "ollama" && (lastError is java.net.ConnectException || lastError is java.net.UnknownHostException) ->
                         "Ollama সার্ভারের সাথে সংযোগ করা যাচ্ছে না (${config?.baseUrl ?: ollamaBaseUrl})।\n\n" +
                             "সমাধান: Ollama চালু আছে কিনা (`ollama serve`) এবং Settings-এ সঠিক সার্ভার URL দেওয়া আছে কিনা যাচাই করুন।"
-                    else -> "উত্তর পাওয়া যায়নি: ${lastError?.message ?: "Unknown error"}"
+                    else -> "সার্ভার থেকে উত্তর পাওয়া যায়নি: ${lastError?.message ?: "Unknown error"}"
                 }
-                feed.add(FeedItem(FeedKind.SYSTEM, formattedError))
+                val dialogTitle = when {
+                    apiErr != null && apiErr.code == 401 -> "Authentication ব্যর্থ (401)"
+                    apiErr != null && (apiErr.code == 429 || apiErr.code == 402 || isLimitError(apiErr)) -> "API লিমিট / কোটা শেষ"
+                    apiErr != null -> "প্রোভাইডার ত্রুটি (${apiErr.code})"
+                    else -> "সংযোগ বা সার্ভার সমস্যা"
+                }
+                val rawBodyText = apiErr?.body?.take(2000)
+                    ?: lastError?.let { "${it::class.java.simpleName}: ${it.message.orEmpty()}" }.orEmpty()
+                updateState(sessionId) {
+                    it.copy(
+                        apiLimitWarning = ApiLimitWarningState(
+                            title = dialogTitle,
+                            summary = formattedError,
+                            rawServerResponse = rawBodyText,
+                            providerName = config?.name ?: providerId,
+                            modelId = model,
+                            httpCode = apiErr?.code,
+                            rotatedKeysCount = keysRotatedInStep
+                        )
+                    )
+                }
                 memory = memory.copy(
                     status = "INTERRUPTED_ERROR",
                     lastError = lastError?.message?.take(220) ?: formattedError.take(220),
@@ -886,6 +961,32 @@ object AgentExecutionManager {
             val cleanThinking = sanitizeVisibleModelText(extractedThinking, latestUserText).trim().take(12_000)
 
             if (allCalls.isEmpty()) {
+                if (cleanText.isBlank() && thinkingOnlyNudges < 2) {
+                    thinkingOnlyNudges++
+                    updateState(sessionId) {
+                        it.copy(
+                            statusText = "চূড়ান্ত উত্তর তৈরি করছে…",
+                            feedItems = feed.toList()
+                        )
+                    }
+                    notificationSyncCallback?.invoke()
+                    if (cleanThinking.isNotBlank()) {
+                        workingMessages.add(
+                            ChatMessage(
+                                role = "assistant",
+                                content = "<think>\n${cleanThinking.take(2500)}\n</think>"
+                            )
+                        )
+                    }
+                    workingMessages.add(
+                        ChatMessage(
+                            role = "user",
+                            content = "[AUTO-CONTINUE] You ended the turn without outputting a visible final answer. Deliver a clear, complete final response to the user now."
+                        )
+                    )
+                    continue
+                }
+
                 val hasPendingTodos = latestTodos.any { it.status != "completed" }
                 val needsSelfCorrection = lastVerificationFailed
                 val needsVerification = workspaceMutatedInRun && !ranVerificationSinceLastMutation
@@ -940,14 +1041,14 @@ object AgentExecutionManager {
                         hasPendingTodos ->
                             valUnfinishedPrompt(latestTodos)
                         else ->
-                            "[AUTO-CONTINUE] Do NOT pause or narrate 'checking/installing/starting:' without a tool call! Execute the required tool NOW (`run_command`, `read_skill`, `todo_write`, `read_file`, `edit_file`, `create_folder`, `write_file`, `glob_files`, `list_files`, `search_files`, or `ask_user`). If your model cannot emit native tool calls, output `<tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>` immediately."
+                            "[AUTO-CONTINUE] Do NOT pause or narrate 'checking/installing/starting:' without a tool call! Execute the required tool NOW (`run_command`, `read_skill`, `todo_write`, `read_file`, `edit_file`, `create_folder`, `write_file`, `glob_files`, `list_files`, `search_files`, `web_search`, `web_fetch`, or `ask_user`). If your model cannot emit native tool calls, output `<tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>` immediately."
                     }
                     workingMessages.add(ChatMessage(role = "user", content = nudgeInstruction))
                     continue
                 }
 
                 consecutiveStallNudges = 0
-                sealCurrentActivityPhase()
+                thinkingOnlyNudges = 0
 
                 if (promptBundle.intent == AgentIntent.CODING_TASK) {
                     if (hasPendingTodos && !needsVerification && !needsSelfCorrection) {
@@ -991,7 +1092,11 @@ object AgentExecutionManager {
                     )
                 }
 
-                val finalAnswerText = cleanText.ifBlank { sanitizeVisibleModelText(visibleBodyText, latestUserText) }.ifBlank { turnResult.text }
+                val finalAnswerText = cleanText
+                    .ifBlank { sanitizeVisibleModelText(visibleBodyText, latestUserText) }
+                    .ifBlank { cleanThinking }
+                    .ifBlank { turnResult.text }
+                    .ifBlank { "উত্তরটি সম্পূর্ণভাবে রিসিভ করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন বা মডেল পরিবর্তন করুন।" }
                 val finalItem = FeedItem(
                     kind = FeedKind.ANSWER,
                     text = finalAnswerText,
@@ -1034,12 +1139,6 @@ object AgentExecutionManager {
             }
 
             consecutiveStallNudges = 0
-            // Previous finished/failed activity group stays sealed above any new thinking/message or failed phase
-            if (activityFeedIdx >= 0 &&
-                (cleanText.isNotEmpty() || cleanThinking.isNotEmpty() || activitySteps.any { it.status == ActivityStepStatus.FAILED })
-            ) {
-                sealCurrentActivityPhase()
-            }
             if (cleanText.isNotEmpty() || cleanThinking.isNotEmpty()) {
                 val partialItem = FeedItem(
                     kind = FeedKind.ANSWER,
@@ -1114,19 +1213,21 @@ object AgentExecutionManager {
                         outputForModel = "User answered: $userAnswer",
                         success = true
                     )
-                    activitySteps.add(
-                        AgentActivityStep(
-                            id = "${call.id}_${activitySteps.size}",
+                    val qaStamp = nextStamp()
+                    upsertSingleCommandStep(
+                        cmdStamp = qaStamp,
+                        step = AgentActivityStep(
+                            id = "${call.id}_$qaStamp",
                             toolName = "ask_user",
                             title = qaExec.summaryTitle,
+                            purpose = "কাজ এগিয়ে নেওয়ার আগে আপনার সিদ্ধান্ত জানতে এই প্রশ্ন করা হয়েছে",
                             folderPath = folderName ?: "/",
                             commandOrDetail = qSpec.question,
                             output = "Question: ${qSpec.question}\nAnswer: $userAnswer",
                             status = ActivityStepStatus.DONE,
-                            timestamp = System.currentTimeMillis()
+                            timestamp = qaStamp
                         )
                     )
-                    upsertActivityGroup()
                     feed.add(FeedItem(FeedKind.SYSTEM, "প্রশ্ন: ${qSpec.question}\nআপনার উত্তর: $userAnswer"))
                     memory = updateMemoryWithTool(memory, call, qaExec, providerId, model)
                     if (!call.isInlineFallback) {
@@ -1201,7 +1302,9 @@ object AgentExecutionManager {
                         if (workspaceMutatedInRun) pipelineSnapshot.activeStage else AgentStage.INSPECT_PROJECT
                     "todo_write" -> AgentStage.CREATE_PLAN
                     "create_folder", "write_file", "edit_file", "delete_file",
+                    "browser_navigate", "browser_click", "browser_type", "browser_scroll", "browser_eval_js",
                     "github_write_file", "github_delete_file", "github_create_branch", "github_issues_prs" -> AgentStage.EXECUTE_PLAN
+                    "browser_read_page", "browser_devtools" -> AgentStage.VERIFY_COMPLETION
                     "run_command" -> AgentStage.RUN_TESTS
                     else -> pipelineSnapshot.activeStage
                 }
@@ -1216,6 +1319,13 @@ object AgentExecutionManager {
                     "search_files" -> "ধাপ ৪/১০ (Inspect Project): কোডে খোঁজা হচ্ছে…"
                     "read_skill" -> "ধাপ ৩/১০ (Discover Skills): স্কিল পড়া হচ্ছে…"
                     "todo_write" -> "ধাপ ৫/১০ (Create Plan): কাজের ধাপ সাজাচ্ছে…"
+                    "browser_navigate" -> "ব্রাউজারে পেজ খোলা হচ্ছে…"
+                    "browser_read_page" -> "ব্রাউজার পেজের কনটেন্ট পড়া হচ্ছে…"
+                    "browser_click" -> "ব্রাউজার এলিমেন্টে ক্লিক করছে…"
+                    "browser_type" -> "ব্রাউজার ইনপুটে টাইপ করছে…"
+                    "browser_scroll" -> "ব্রাউজার পেজ স্ক্রল করছে…"
+                    "browser_eval_js" -> "ব্রাউজারে JavaScript চালাচ্ছে…"
+                    "browser_devtools" -> "Chrome DevTools কনসোল ও নেটওয়ার্ক দেখছে…"
                     "github_list_repos" -> "GitHub রিপোজিটরি তালিকা লোড হচ্ছে…"
                     "github_list_files" -> "GitHub রিপোজিটরি ফাইল দেখছে…"
                     "github_read_file" -> "GitHub থেকে ফাইল পড়া হচ্ছে…"
@@ -1234,24 +1344,24 @@ object AgentExecutionManager {
                 }
                 advancePipeline(activeStage = toolStage, note = runningStatus)
 
-                val stepId = "${call.id}_${activitySteps.size}"
-                val activeStep = AgentActivityStep(
+                val cmdStamp = nextStamp()
+                val stepId = "${call.id}_${stepNum}_$callIdx"
+                var currentStep = AgentActivityStep(
                     id = stepId,
                     toolName = call.name,
                     title = stepMeta.initialTitle,
+                    purpose = stepMeta.purpose,
                     targetFile = stepMeta.targetFile,
                     folderPath = stepMeta.folderPath,
                     commandOrDetail = stepMeta.commandOrDetail,
                     output = "",
                     status = ActivityStepStatus.RUNNING,
-                    timestamp = System.currentTimeMillis()
+                    timestamp = cmdStamp
                 )
-                val stepListIdx = activitySteps.size
-                activitySteps.add(activeStep)
-                upsertActivityGroup()
+                upsertSingleCommandStep(cmdStamp, currentStep)
 
                 updateState(sessionId) {
-                    it.copy(statusText = runningStatus, feedItems = feed.toList())
+                    it.copy(statusText = runningStatus, feedItems = synchronized(feed) { feed.toList() })
                 }
                 notificationSyncCallback?.invoke()
 
@@ -1282,17 +1392,16 @@ object AgentExecutionManager {
                                     ""
                                 }
                             }
-                            if (shouldEmit && stepListIdx in activitySteps.indices) {
-                                synchronized(activitySteps) {
-                                    activitySteps[stepListIdx] = activitySteps[stepListIdx].copy(output = snapshotText)
-                                    upsertActivityGroup()
-                                }
+                            if (shouldEmit) {
+                                currentStep = currentStep.copy(output = snapshotText)
+                                upsertSingleCommandStep(cmdStamp, currentStep)
                                 updateState(sessionId) { st ->
-                                    st.copy(statusText = runningStatus, feedItems = feed.toList())
+                                    st.copy(statusText = runningStatus, feedItems = synchronized(feed) { feed.toList() })
                                 }
                             }
                         }
-                    }
+                    },
+                    sessionId = sessionId
                 )
                 if (call.name in setOf("write_file", "edit_file", "delete_file", "create_folder") && exec.success) {
                     workspaceMutated = true
@@ -1370,18 +1479,14 @@ object AgentExecutionManager {
                     liveCollected.isNotBlank() -> liveCollected
                     else -> "(কোনো আউটপুট নেই)"
                 }
-                if (stepListIdx in activitySteps.indices) {
-                    synchronized(activitySteps) {
-                        activitySteps[stepListIdx] = activitySteps[stepListIdx].copy(
-                            title = exec.summaryTitle,
-                            output = finalOutputText,
-                            status = if (exec.success) ActivityStepStatus.DONE else ActivityStepStatus.FAILED
-                        )
-                        upsertActivityGroup()
-                    }
-                }
+                currentStep = currentStep.copy(
+                    title = exec.summaryTitle,
+                    output = finalOutputText,
+                    status = if (exec.success) ActivityStepStatus.DONE else ActivityStepStatus.FAILED
+                )
+                upsertSingleCommandStep(cmdStamp, currentStep)
                 updateState(sessionId) {
-                    it.copy(statusText = runningStatus, feedItems = feed.toList())
+                    it.copy(statusText = runningStatus, feedItems = synchronized(feed) { feed.toList() })
                 }
 
                 memory = updateMemoryWithTool(memory, call, exec, providerId, model)
@@ -1443,6 +1548,9 @@ object AgentExecutionManager {
         val targetPath = runCatching {
             val obj = gson.fromJson(call.argumentsJson, JsonObject::class.java)
             obj?.get("path")?.takeIf { !it.isJsonNull }?.asString
+                ?: obj?.get("url")?.takeIf { !it.isJsonNull }?.asString
+                ?: obj?.get("target")?.takeIf { !it.isJsonNull }?.asString
+                ?: obj?.get("selector")?.takeIf { !it.isJsonNull }?.asString
                 ?: obj?.get("command")?.takeIf { !it.isJsonNull }?.asString
                 ?: obj?.get("query")?.takeIf { !it.isJsonNull }?.asString
         }.getOrNull().orEmpty()
@@ -1463,6 +1571,7 @@ object AgentExecutionManager {
         val findingSnippet = exec.outputForModel.lineSequence().take(6).joinToString(" | ").take(260)
         val nextFindings = if (findingSnippet.isNotBlank() && call.name in setOf(
                 "read_file", "search_files", "glob_files", "read_skill", "run_command",
+                "browser_navigate", "browser_read_page", "browser_devtools",
                 "github_read_file", "github_list_files", "github_list_repos", "github_search_code", "github_list_commits_branches"
             )
         ) {
@@ -1592,14 +1701,15 @@ object AgentExecutionManager {
         }
     }
 
-    private data class ActivityStepMeta(
+    internal data class ActivityStepMeta(
         val initialTitle: String,
+        val purpose: String,
         val targetFile: String,
         val folderPath: String,
         val commandOrDetail: String
     )
 
-    private fun extractActivityStepMeta(
+    internal fun extractActivityStepMeta(
         toolName: String,
         argumentsJson: String,
         workspaceFolderName: String
@@ -1613,14 +1723,19 @@ object AgentExecutionManager {
         val query = arg("query")
         val pattern = arg("pattern")
         val skillName = arg("skill_name")
+        val browserUrl = arg("url")
+        val browserTarget = arg("target").ifBlank { arg("selector") }
+        val explicitReason = arg("reason").ifBlank { arg("purpose") }.ifBlank { arg("description") }
 
         val folder = when {
             toolName == "list_files" -> path.ifBlank { workspaceFolderName.ifBlank { "/" } }
+            toolName.startsWith("browser_") -> "Chrome Browser"
             path.contains('/') -> path.substringBeforeLast('/')
             else -> workspaceFolderName.ifBlank { "/" }
         }
         val file = when (toolName) {
-            "run_command", "list_files", "create_folder", "search_files", "glob_files", "todo_write", "ask_user" -> ""
+            "run_command", "list_files", "create_folder", "search_files", "glob_files", "todo_write", "ask_user",
+            "browser_navigate", "browser_read_page", "browser_click", "browser_type", "browser_scroll", "browser_eval_js", "browser_devtools" -> ""
             "read_skill" -> skillName
             else -> path.substringAfterLast('/')
         }
@@ -1630,8 +1745,19 @@ object AgentExecutionManager {
             "search_files" -> if (query.isNotBlank()) "Query: \"$query\"" else path
             "glob_files" -> if (pattern.isNotBlank()) "Glob: $pattern" else path
             "read_skill" -> if (skillName.isNotBlank()) "Skill: $skillName" else "read_skill"
-            "todo_write" -> "Claude Code Task Checklist"
+            "todo_write" -> "Task Checklist Update"
             "ask_user" -> arg("question").take(80)
+            "browser_navigate" -> browserUrl.take(90)
+            "browser_click", "browser_type" -> browserTarget.take(80)
+            "browser_devtools" -> "Section: ${arg("section").ifBlank { "all" }}"
+            "browser_eval_js" -> arg("script").take(80)
+            "browser_scroll" -> "Scroll ${arg("direction").ifBlank { "down" }}"
+            "web_search" -> "Query: \"${query.take(80)}\""
+            "web_fetch" -> browserUrl.take(90)
+            "list_backups" -> arg("path").ifBlank { "All snapshots" }
+            "restore_backup" -> arg("backup_id").ifBlank { arg("path").ifBlank { "Latest backup" } }
+            "github_create_repo" -> arg("name").ifBlank { "New repository" }
+            "github_edit_file" -> path.ifBlank { arg("repo") }
             else -> path.ifBlank { workspaceFolderName.ifBlank { "/" } }
         }
         val repoArg = arg("repo")
@@ -1648,6 +1774,19 @@ object AgentExecutionManager {
             "read_skill" -> "Loading skill $skillName"
             "todo_write" -> "Updating task checklist"
             "ask_user" -> "Question: ${arg("question").take(48)}"
+            "browser_navigate" -> "Browser: Opening ${browserUrl.take(44)}"
+            "browser_read_page" -> "Browser: Reading page DOM"
+            "browser_click" -> "Browser: Clicking ${browserTarget.take(40)}"
+            "browser_type" -> "Browser: Typing into ${browserTarget.take(36)}"
+            "browser_scroll" -> "Browser: Scrolling ${arg("direction").ifBlank { "down" }}"
+            "browser_eval_js" -> "Browser: Running JS"
+            "browser_devtools" -> "DevTools: Inspecting ${arg("section").ifBlank { "all" }}"
+            "web_search" -> "Web Search: \"${query.take(48)}\""
+            "web_fetch" -> "Web Fetch: ${browserUrl.take(48)}"
+            "list_backups" -> "Backups: Listing snapshots"
+            "restore_backup" -> "Restore Backup: ${arg("path").ifBlank { arg("backup_id").ifBlank { "snapshot" } }}"
+            "github_create_repo" -> "GitHub: Creating repo ${arg("name")}"
+            "github_edit_file" -> "GitHub: Editing ${file.ifBlank { path }}"
             "github_list_repos" -> "GitHub: Listing repositories"
             "github_list_files" -> "GitHub: Listing ${path.ifBlank { repoArg.ifBlank { "repo" } }}"
             "github_read_file" -> "GitHub: Reading ${file.ifBlank { path }}"
@@ -1659,8 +1798,48 @@ object AgentExecutionManager {
             "github_issues_prs" -> "GitHub: Issues & PRs"
             else -> "Running $toolName"
         }
+        val inferredPurpose = explicitReason.ifBlank {
+            when (toolName) {
+                "run_command" -> {
+                    val lowCmd = command.lowercase()
+                    when {
+                        "gradle" in lowCmd || "test" in lowCmd || "pytest" in lowCmd || "npm test" in lowCmd || "lint" in lowCmd ->
+                            "প্রজেক্টের বিল্ড, সিনট্যাক্স ও টেস্ট যাচাই করতে কমান্ড চালানো হচ্ছে"
+                        "apktool" in lowCmd || "jadx" in lowCmd || "baksmali" in lowCmd || "apksigner" in lowCmd || "zipalign" in lowCmd ->
+                            "APK / Smali / রিসোর্স বিশ্লেষণ ও রিভার্স ইঞ্জিনিয়ারিং টুল চালানো হচ্ছে"
+                        "git " in lowCmd -> "সোর্স কোডের Git স্ট্যাটাস/হিস্ট্রি বা পরিবর্তন যাচাই করা হচ্ছে"
+                        "pip " in lowCmd || "npm " in lowCmd || "pkg " in lowCmd -> "প্রয়োজনীয় প্যাকেজ বা ডিপেনডেন্সি যাচাই/ইনস্টল করা হচ্ছে"
+                        else -> "ওয়ার্কস্পেসে প্রয়োজনীয় টার্মিনাল অপারেশন সম্পন্ন করতে কমান্ড চালানো হচ্ছে"
+                    }
+                }
+                "read_file" -> "ফাইলের বর্তমান কোড ও কনফিগারেশন বুঝতে `${file.ifBlank { path }}` পড়া হচ্ছে"
+                "edit_file" -> "`${file.ifBlank { path }}` ফাইলের নির্দিষ্ট অংশ সার্জিক্যালভাবে আপডেট করা হচ্ছে (ব্যাকআপসহ)"
+                "write_file" -> "`${file.ifBlank { path }}` ফাইল তৈরি বা সম্পূর্ণ নতুন কোড লেখা হচ্ছে (ব্যাকআপসহ)"
+                "create_folder" -> "প্রজেক্টের কাঠামো অনুযায়ী `${path.ifBlank { "নতুন" }}` ফোল্ডার তৈরি করা হচ্ছে"
+                "delete_file" -> "অপ্রয়োজনীয় বা পুরোনো `${file.ifBlank { path }}` ফাইল অপসারণ করা হচ্ছে (ব্যাকআপসহ)"
+                "list_files" -> "`${folder.ifBlank { "/" }}` ফোল্ডারের ফাইল ও ডিরেক্টরি কাঠামো দেখা হচ্ছে"
+                "glob_files" -> "`$pattern` প্যাটার্ন অনুযায়ী প্রাসঙ্গিক ফাইলগুলো খুঁজে বের করা হচ্ছে"
+                "search_files" -> "কোডবেসে \"$query\" রেফারেন্স কোথায় আছে তা খোঁজা হচ্ছে"
+                "read_skill" -> "কাজের নির্ভুল গাইডলাইন পেতে `$skillName` স্কিল ডকুমেন্ট পড়া হচ্ছে"
+                "todo_write" -> "টাস্ক প্ল্যান ও চলমান কাজের অগ্রগতি আপডেট করা হচ্ছে"
+                "web_search" -> "ইন্টারনেট থেকে \"$query\" সম্পর্কে সাম্প্রতিক তথ্য ও ডকুমেন্টেশন খোঁজা হচ্ছে"
+                "web_fetch" -> "নির্দিষ্ট ওয়েবপেজ থেকে পরিষ্কার টেক্সট কনটেন্ট সংগ্রহ করা হচ্ছে"
+                "list_backups" -> "সোর্স কোডের স্বয়ংক্রিয় ব্যাকআপ স্ন্যাপশট তালিকা দেখা হচ্ছে"
+                "restore_backup" -> "পূর্বের সংরক্ষিত স্ন্যাপশট থেকে ফাইল রিস্টোর করা হচ্ছে"
+                "browser_navigate" -> "ইন-অ্যাপ Chrome ব্রাউজারে নির্দিষ্ট URL লোড করা হচ্ছে"
+                "browser_read_page" -> "বর্তমান ওয়েবপেজের টেক্সট, লিংক ও DOM এলিমেন্ট বিশ্লেষণ করা হচ্ছে"
+                "browser_click" -> "ওয়েবপেজের নির্দিষ্ট এলিমেন্ট/বাটনে ক্লিক করে পরবর্তী ধাপে যাওয়া হচ্ছে"
+                "browser_type" -> "ওয়েবপেজের ইনপুট ফিল্ডে প্রয়োজনীয় টেক্সট লেখা হচ্ছে"
+                "browser_scroll" -> "ওয়েবপেজের বাকি অংশ দেখতে পেজ স্ক্রল করা হচ্ছে"
+                "browser_eval_js" -> "পেজ থেকে ডেটা বা DOM স্টেট সংগ্রহ করতে JavaScript চালানো হচ্ছে"
+                "browser_devtools" -> "Chrome DevTools-এর নেটওয়ার্ক, সোর্স ও কনসোল লগ পরীক্ষা করা হচ্ছে"
+                else -> if (toolName.startsWith("github_")) "GitHub রিপোজিটরি সংক্রান্ত তথ্য বা পরিবর্তন পরিচালনা করা হচ্ছে"
+                else "কাজের অংশ হিসেবে `$toolName` টুলটি চালানো হচ্ছে"
+            }
+        }
         return ActivityStepMeta(
             initialTitle = title,
+            purpose = inferredPurpose,
             targetFile = file,
             folderPath = folder,
             commandOrDetail = detail

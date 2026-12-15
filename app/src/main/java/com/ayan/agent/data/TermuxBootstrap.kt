@@ -131,14 +131,17 @@ object TermuxBootstrap {
 
             if (hasBundledBootstrap(context, arch)) {
                 return@withLock runCatching {
-                    onProgress(0.25f)
-                    onLog("প্রি-ইনস্টলড Termux পরিবেশ প্রস্তুত হচ্ছে ($arch)…")
+                    onProgress(0.15f)
+                    onLog("বিল্ট-ইন Termux পরিবেশ প্রস্তুত হচ্ছে ($arch)…")
                     context.assets.open(bundledAssetPath(arch)).use { assetStream ->
-                        extractBootstrap(BufferedInputStream(assetStream), stagingDir(filesDir), onLog)
+                        extractBootstrap(BufferedInputStream(assetStream, 64 * 1024), stagingDir(filesDir), onLog)
                     }
                     onProgress(0.85f)
                     val prefix = prefixDir(filesDir)
-                    if (prefix.exists()) prefix.deleteRecursively()
+                    prefix.parentFile?.mkdirs()
+                    if (prefix.exists() || Files.isSymbolicLink(prefix.toPath())) {
+                        prefix.deleteRecursively()
+                    }
                     if (!stagingDir(filesDir).renameTo(prefix)) {
                         onLog("Could not move runtime into place.")
                         return@runCatching false
@@ -334,9 +337,11 @@ object TermuxBootstrap {
                     val reader = zipInput.bufferedReader()
                     var line = reader.readLine()
                     while (line != null) {
-                        val parts = line.split("←")
-                        require(parts.size == 2) { "Malformed symlink line: $line" }
-                        symlinks.add(parts[0] to parts[1])
+                        if (line.isNotBlank()) {
+                            val parts = line.split("←")
+                            require(parts.size == 2) { "Malformed symlink line: $line" }
+                            symlinks.add(parts[0] to parts[1])
+                        }
                         line = reader.readLine()
                     }
                 } else {
@@ -367,7 +372,7 @@ object TermuxBootstrap {
         for ((target, linkPath) in symlinks) {
             val link = File(stagingDir, linkPath)
             link.parentFile?.mkdirs()
-            if (link.exists() || Files.isSymbolicLink(link.toPath())) link.delete()
+            if (link.exists() || Files.isSymbolicLink(link.toPath())) link.deleteRecursively()
             Files.createSymbolicLink(link.toPath(), File(target).toPath())
         }
         onLog("Extracted ${stagingDir.absolutePath}")

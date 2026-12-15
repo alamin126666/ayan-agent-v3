@@ -13,7 +13,7 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.ayanagent.pcqojl"
+    applicationId = "com.ayan.agent"
     minSdk = 26
     targetSdk = 36
     versionCode = 1
@@ -81,10 +81,18 @@ android {
   }
   androidResources {
     noCompress += "zip"
+    localeFilters += listOf("en", "bn")
   }
   packaging {
     jniLibs {
       useLegacyPackaging = true
+    }
+    resources {
+      excludes += listOf(
+        "/META-INF/{AL2.0,LGPL2.1}",
+        "META-INF/*.version",
+        "DebugProbesKt.bin"
+      )
     }
   }
   testOptions {

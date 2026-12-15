@@ -3,12 +3,20 @@ package com.ayan.agent.ui.components
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -16,6 +24,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -43,12 +52,14 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -60,6 +71,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -72,8 +85,10 @@ import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ayan.agent.ui.theme.JetBrainsMonoFontFamily
@@ -160,43 +175,9 @@ fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
     if (safeRaw.length <= 24_000) {
         markdownBlockCache.get(safeRaw)?.let { return it }
     }
-    val out = mutableListOf<MarkdownBlock>()
-    var idx = 0
-    val len = safeRaw.length
-    while (idx < len && out.size < 180) {
-        val open = safeRaw.indexOf("```", idx)
-        if (open == -1) {
-            val tail = safeRaw.substring(idx)
-            if (tail.isNotBlank()) out.addAll(parseProseChunk(tail))
-            break
-        }
-        if (open > idx) {
-            val before = safeRaw.substring(idx, open)
-            if (before.isNotBlank()) out.addAll(parseProseChunk(before))
-        }
-        val headerEnd = safeRaw.indexOf('\n', open + 3)
-        if (headerEnd == -1) {
-            val rest = safeRaw.substring(open + 3).trim()
-            if (rest.isNotEmpty()) out.add(MarkdownBlock.Code("", rest))
-            break
-        }
-        val lang = safeRaw.substring(open + 3, headerEnd).trim()
-        val close = safeRaw.indexOf("```", headerEnd + 1)
-        val code = if (close == -1) {
-            safeRaw.substring(headerEnd + 1).trimEnd()
-        } else {
-            safeRaw.substring(headerEnd + 1, close).trimEnd()
-        }
-        val chartBlock = if (lang.lowercase() in setOf("chart", "graph", "bar", "bars", "barchart")) {
-            parseChartBlock(code)
-        } else null
-        val diffBlock = if (chartBlock == null && lang.equals("diff", ignoreCase = true)) {
-            parseDiffBlock("", code.lines())
-        } else null
-        out.add(chartBlock ?: diffBlock ?: MarkdownBlock.Code(lang, code))
-        idx = if (close == -1) len else close + 3
-    }
-    val resolved = out.take(180).ifEmpty { listOf(MarkdownBlock.Prose(safeRaw.trim())) }
+    val resolved = parseMarkdownLines(safeRaw.lines(), depth = 0)
+        .take(180)
+        .ifEmpty { listOf(MarkdownBlock.Prose(safeRaw.trim())) }
     if (safeRaw.length <= 24_000) {
         markdownBlockCache.put(safeRaw, resolved)
     }
@@ -254,9 +235,77 @@ private val bulletListRegex = Regex("^[-*+]\\s+(.+)$")
 private val dividerRegex = Regex("^(\\*\\s*\\*\\s*\\*|-{3,}|_{3,}|<hr\\s*/?>)\\s*$", RegexOption.IGNORE_CASE)
 private val tableSeparatorRegex = Regex("^\\|?(\\s*:?-{2,}:?\\s*\\|)+(\\s*:?-{2,}:?\\s*\\|?)?\\s*$")
 private val calloutHeaderRegex = Regex("^\\[!(NOTE|TIP|WARNING|IMPORTANT|CAUTION|SUCCESS|STEP|DELIVERY|SUMMARY|REVIEW|FIX)]\\s*(.*)$", RegexOption.IGNORE_CASE)
-private val boxOpenRegex = Regex("^:::\\s*(box|success|step|info|warning|tip|summary|delivery|review|fix|diff|compare|before-after)(?:\\s+(.*))?$", RegexOption.IGNORE_CASE)
+private val boxOpenRegex = Regex(
+    "^(?:(?:#{1,6}|>|[-*+])\\s*|\\*{1,3}|_{1,3})*:{3,}\\s*(box|success|step|info|warning|tip|summary|delivery|review|fix|diff|compare|before-after)(?:(?:\\s+|(?=:{3,}))(.*))?$",
+    RegexOption.IGNORE_CASE
+)
+private val standaloneBoxCloseRegex = Regex("^(?:[*_#>\\s]*):{3,}(?:[*_\\s]*)$")
+private val trailingBoxCloseSuffixRegex = Regex("(:{3,}(?:\\*{1,3}|_{1,3}|\\s)*)$")
+private val openingTitleCloseSuffixRegex = Regex("(?:\\*{1,3}|_{1,3}|#+|\\s)*:{3,}(?:\\*{1,3}|_{1,3}|#+|\\s)*$")
 private val diffBeforeSectionRegex = Regex("^(?:before|আগে|আগে ছিল|পুরনো|old)\\s*:?\\s*(.*)$", RegexOption.IGNORE_CASE)
 private val diffAfterSectionRegex = Regex("^(?:after|এখন|এখন আছে|এখন হয়েছে|নতুন|fixed|new)\\s*:?\\s*(.*)$", RegexOption.IGNORE_CASE)
+
+private fun defaultBoxTitle(variant: String): String = when (variant) {
+    "success", "delivery" -> "সম্পন্ন হয়েছে"
+    "review" -> "সম্পূর্ণ কাজের রিভিউ"
+    "fix" -> "সমস্যা ও সমাধান"
+    "step" -> "কাজের ধাপ"
+    "warning" -> "সতর্কতা"
+    "tip" -> "টিপস"
+    "info", "summary" -> "সারসংক্ষেপ"
+    else -> ""
+}
+
+private fun cleanBoxTitle(raw: String): String {
+    var s = openingTitleCloseSuffixRegex.replace(raw.trim(), "").trim()
+    if (s.startsWith("**") && s.endsWith("**") && s.length > 4) {
+        s = s.removePrefix("**").removeSuffix("**").trim()
+    } else if (s.startsWith("__") && s.endsWith("__") && s.length > 4) {
+        s = s.removePrefix("__").removeSuffix("__").trim()
+    }
+    if (s.endsWith("**") && !s.startsWith("**") && s.windowed(2).count { it == "**" } % 2 == 1) {
+        s = s.removeSuffix("**").trim()
+    }
+    if (s.endsWith("__") && !s.startsWith("__") && s.windowed(2).count { it == "__" } % 2 == 1) {
+        s = s.removeSuffix("__").trim()
+    }
+    return s
+}
+
+private fun extractClosingBoxLine(rawLine: String): String? {
+    val trimmed = rawLine.trim()
+    if (trimmed.isEmpty()) return null
+    if (standaloneBoxCloseRegex.matches(trimmed)) return ""
+    if (boxOpenRegex.matches(trimmed)) return null
+    val match = trailingBoxCloseSuffixRegex.find(rawLine.trimEnd()) ?: return null
+    val fullEnd = rawLine.trimEnd()
+    val colonStart = match.range.first
+    var prefix = fullEnd.substring(0, colonStart).trimEnd()
+    val afterColons = fullEnd.substring(colonStart).dropWhile { it == ':' }.trim()
+    if ((afterColons == "**" || afterColons == "__") && prefix.contains(afterColons) && !prefix.endsWith(afterColons)) {
+        prefix += afterColons
+    }
+    return prefix
+}
+
+private fun hasLaterBoxClose(lines: List<String>, startIdx: Int): Boolean {
+    var inFence = false
+    for (j in startIdx until lines.size) {
+        val t = lines[j].trim()
+        if (!inFence && t.startsWith("```")) {
+            val rest = t.removePrefix("```")
+            if (!rest.contains("```")) inFence = true
+            continue
+        }
+        if (inFence) {
+            if (lines[j].contains("```")) inFence = false
+            continue
+        }
+        if (boxOpenRegex.matches(t)) return false
+        if (extractClosingBoxLine(lines[j]) != null) return true
+    }
+    return false
+}
 
 private fun parseDiffBlock(rawTitle: String, rawLines: List<String>): MarkdownBlock.DiffCard? {
     val diffLines = mutableListOf<DiffLine>()
@@ -329,8 +378,132 @@ private fun parseDiffBlock(rawTitle: String, rawLines: List<String>): MarkdownBl
 private val htmlBreakRegex = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
 private val htmlWrapperTagRegex = Regex("</?(?:p|div|span|details|summary|section)(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE)
 
-private fun parseProseChunk(chunk: String, depth: Int = 0): List<MarkdownBlock> {
-    val lines = chunk.lines()
+private fun parseMarkdownLines(lines: List<String>, depth: Int = 0): List<MarkdownBlock> {
+    val out = mutableListOf<MarkdownBlock>()
+    val proseSection = mutableListOf<String>()
+    var i = 0
+
+    fun flushProseSection() {
+        if (proseSection.isNotEmpty()) {
+            out.addAll(parseProseChunk(proseSection))
+            proseSection.clear()
+        }
+    }
+
+    while (i < lines.size && out.size < 180) {
+        val rawLine = lines[i]
+        val trimmed = rawLine.trim()
+
+        // Fenced code / chart / diff block (```)
+        val fenceIdx = rawLine.indexOf("```")
+        if (fenceIdx != -1 && rawLine.substring(0, fenceIdx).isBlank()) {
+            flushProseSection()
+            val afterOpen = rawLine.substring(fenceIdx + 3)
+            val inlineCloseIdx = afterOpen.indexOf("```")
+            if (inlineCloseIdx != -1) {
+                val inlineCode = afterOpen.substring(0, inlineCloseIdx).trim()
+                if (inlineCode.isNotEmpty()) out.add(MarkdownBlock.Code("", inlineCode))
+                i++
+                continue
+            }
+            val lang = afterOpen.trim()
+            i++
+            val codeLines = mutableListOf<String>()
+            while (i < lines.size) {
+                val cur = lines[i]
+                val closeIdx = cur.indexOf("```")
+                if (closeIdx != -1) {
+                    val beforeClose = cur.substring(0, closeIdx)
+                    if (beforeClose.isNotBlank()) codeLines.add(beforeClose)
+                    i++
+                    break
+                }
+                codeLines.add(cur)
+                i++
+            }
+            val code = codeLines.joinToString("\n").trimEnd()
+            val chartBlock = if (lang.lowercase() in setOf("chart", "graph", "bar", "bars", "barchart")) {
+                parseChartBlock(code)
+            } else null
+            val diffBlock = if (chartBlock == null && lang.equals("diff", ignoreCase = true)) {
+                parseDiffBlock("", code.lines())
+            } else null
+            out.add(chartBlock ?: diffBlock ?: MarkdownBlock.Code(lang, code))
+            continue
+        }
+
+        // Fenced container box (:::box / :::success / :::step / :::info / :::warning / :::review / :::fix / :::diff ...)
+        val boxOpen = if (depth < 2) boxOpenRegex.matchEntire(trimmed) else null
+        if (boxOpen != null) {
+            flushProseSection()
+            val variant = boxOpen.groupValues[1].lowercase()
+            val rawTitleCandidate = boxOpen.groupValues[2].trim()
+            val openingEndsWithClose = rawTitleCandidate.replace(Regex("(?:\\*{1,3}|_{1,3}|#+|\\s)+$"), "").endsWith(":::")
+            val hasLaterClose = hasLaterBoxClose(lines, i + 1)
+            if (openingEndsWithClose && !hasLaterClose &&
+                (i + 1 >= lines.size || lines[i + 1].isBlank() || boxOpenRegex.matches(lines[i + 1].trim()))
+            ) {
+                val singleBody = cleanBoxTitle(rawTitleCandidate)
+                val innerBlocks = if (singleBody.isBlank()) emptyList() else parseMarkdownLines(listOf(singleBody), depth + 1)
+                out.add(MarkdownBlock.BoxCard(variant, defaultBoxTitle(variant), innerBlocks))
+                i++
+                continue
+            }
+
+            val rawTitle = cleanBoxTitle(rawTitleCandidate)
+            i++
+            val innerLines = mutableListOf<String>()
+            var inInnerFence = false
+            while (i < lines.size) {
+                val curLine = lines[i]
+                val curTrimmed = curLine.trim()
+                if (!inInnerFence && curTrimmed.startsWith("```")) {
+                    val rest = curTrimmed.removePrefix("```")
+                    if (!rest.contains("```")) inInnerFence = true
+                    innerLines.add(curLine)
+                    i++
+                    continue
+                }
+                if (inInnerFence) {
+                    if (curLine.contains("```")) inInnerFence = false
+                    innerLines.add(curLine)
+                    i++
+                    continue
+                }
+                val closedContent = extractClosingBoxLine(curLine)
+                if (closedContent != null) {
+                    if (closedContent.isNotEmpty()) innerLines.add(closedContent)
+                    i++
+                    break
+                }
+                innerLines.add(curLine)
+                i++
+            }
+            if (variant in setOf("diff", "compare", "before-after")) {
+                val parsedDiff = parseDiffBlock(rawTitle, innerLines)
+                if (parsedDiff != null) {
+                    out.add(parsedDiff)
+                    continue
+                }
+            }
+            val innerBlocks = if (innerLines.isEmpty()) {
+                emptyList()
+            } else {
+                parseMarkdownLines(innerLines, depth + 1)
+            }
+            val title = rawTitle.ifBlank { defaultBoxTitle(variant) }
+            out.add(MarkdownBlock.BoxCard(variant, title, innerBlocks))
+            continue
+        }
+
+        proseSection.add(rawLine)
+        i++
+    }
+    flushProseSection()
+    return out
+}
+
+private fun parseProseChunk(lines: List<String>): List<MarkdownBlock> {
     val blocks = mutableListOf<MarkdownBlock>()
     val proseBuf = mutableListOf<String>()
     var i = 0
@@ -350,50 +523,6 @@ private fun parseProseChunk(chunk: String, depth: Int = 0): List<MarkdownBlock> 
         if (trimmed.isEmpty()) {
             flushProse()
             i++
-            continue
-        }
-
-        // Fenced container box (:::box / :::success / :::step / :::info / :::warning ...)
-        val boxOpen = if (depth < 2) boxOpenRegex.matchEntire(trimmed) else null
-        if (boxOpen != null) {
-            flushProse()
-            val variant = boxOpen.groupValues[1].lowercase()
-            val rawTitle = boxOpen.groupValues[2].trim()
-            i++
-            val innerLines = mutableListOf<String>()
-            while (i < lines.size) {
-                if (lines[i].trim() == ":::") {
-                    i++
-                    break
-                }
-                innerLines.add(lines[i])
-                i++
-            }
-            if (variant in setOf("diff", "compare", "before-after")) {
-                val parsedDiff = parseDiffBlock(rawTitle, innerLines)
-                if (parsedDiff != null) {
-                    blocks.add(parsedDiff)
-                    continue
-                }
-            }
-            val innerBlocks = if (innerLines.isEmpty()) {
-                emptyList()
-            } else {
-                parseProseChunk(innerLines.joinToString("\n"), depth + 1)
-            }
-            val title = rawTitle.ifBlank {
-                when (variant) {
-                    "success", "delivery" -> "সম্পন্ন হয়েছে"
-                    "review" -> "সম্পূর্ণ কাজের রিভিউ"
-                    "fix" -> "সমস্যা ও সমাধান"
-                    "step" -> "কাজের ধাপ"
-                    "warning" -> "সতর্কতা"
-                    "tip" -> "টিপস"
-                    "info", "summary" -> "সারসংক্ষেপ"
-                    else -> ""
-                }
-            }
-            blocks.add(MarkdownBlock.BoxCard(variant, title, innerBlocks))
             continue
         }
 
@@ -928,6 +1057,61 @@ internal fun formatInlineMarkdown(
 }
 
 @Composable
+fun rememberShimmerBrush(
+    baseColor: Color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.52f),
+    highlightColor: Color = MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)
+): Brush {
+    val transition = rememberInfiniteTransition(label = "ayan_shimmer")
+    val progress by transition.animateFloat(
+        initialValue = -320f,
+        targetValue = 920f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1250, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "shimmer_offset"
+    )
+    return Brush.linearGradient(
+        colors = listOf(baseColor, highlightColor, baseColor),
+        start = Offset(progress, 0f),
+        end = Offset(progress + 280f, 180f)
+    )
+}
+
+@Composable
+fun ShimmerSkeletonPlaceholder(
+    modifier: Modifier = Modifier
+) {
+    val shimmerBrush = rememberShimmerBrush()
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .height(12.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(shimmerBrush)
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.76f)
+                .height(12.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(shimmerBrush)
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.54f)
+                .height(12.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(shimmerBrush)
+        )
+    }
+}
+
+@Composable
 fun StreamingFastMessageContent(
     answerText: String,
     thinkingText: String,
@@ -935,24 +1119,28 @@ fun StreamingFastMessageContent(
     textColor: Color,
     modifier: Modifier = Modifier
 ) {
+    val shimmerBrush = rememberShimmerBrush()
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         if (thinkingText.isNotBlank()) {
             Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(shimmerBrush)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         ThinkingWaveDots()
                         Text(
@@ -966,7 +1154,8 @@ fun StreamingFastMessageContent(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 8,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
                     )
                 }
             }
@@ -978,17 +1167,31 @@ fun StreamingFastMessageContent(
                 style = MaterialTheme.typography.bodyMedium,
                 color = textColor
             )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.35f)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(shimmerBrush)
+            )
         } else if (thinkingText.isBlank()) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                ThinkingWaveDots()
-                Text(
-                    text = stepLabel.ifBlank { "উত্তর তৈরি হচ্ছে…" },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(shimmerBrush)
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    ThinkingWaveDots()
+                    Text(
+                        text = stepLabel.ifBlank { "উত্তর তৈরি হচ্ছে…" },
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                ShimmerSkeletonPlaceholder()
             }
         }
     }
@@ -1710,58 +1913,311 @@ private fun MarkdownTableCard(
     smallColor: Color,
     textColor: Color
 ) {
+    val context = LocalContext.current
+    val primary = MaterialTheme.colorScheme.primary
+    val tertiary = MaterialTheme.colorScheme.tertiary
     val borderColor = MaterialTheme.colorScheme.outlineVariant
-    val headerBg = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-    val stripeBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+    val headerBrush = Brush.horizontalGradient(
+        colors = listOf(
+            primary.copy(alpha = 0.16f),
+            tertiary.copy(alpha = 0.11f),
+            primary.copy(alpha = 0.16f)
+        )
+    )
+    val topBarBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+    val stripeBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
+    val selectedRowBg = primary.copy(alpha = 0.11f)
     val colCount = headers.size.coerceAtLeast(1)
+    val hScroll = rememberScrollState()
+
+    var appeared by remember(headers, rows) { mutableStateOf(false) }
+    var copied by remember { mutableStateOf(false) }
+    var selectedRowIdx by remember(headers, rows) { mutableStateOf<Int?>(null) }
+
+    LaunchedEffect(headers, rows) {
+        appeared = true
+    }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1600)
+            copied = false
+        }
+    }
+
+    val cardScale by animateFloatAsState(
+        targetValue = if (appeared) 1f else 0.96f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioLowBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "tableCardScale"
+    )
+    val cardAlpha by animateFloatAsState(
+        targetValue = if (appeared) 1f else 0f,
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        label = "tableCardAlpha"
+    )
+
+    // Estimate smart base widths per column so index columns stay compact while text/path columns have room
+    val baseColWidths: List<Dp> = remember(headers, rows) {
+        fun plainLen(s: String): Int = s
+            .replace("`", "")
+            .replace("**", "")
+            .replace("__", "")
+            .trim()
+            .length
+
+        (0 until colCount).map { col ->
+            val hLen = plainLen(headers.getOrElse(col) { "" })
+            val maxRowLen = rows.maxOfOrNull { plainLen(it.getOrElse(col) { "" }) } ?: 0
+            val maxLen = maxOf(hLen, maxRowLen)
+            when {
+                maxLen <= 3 -> 54.dp
+                maxLen <= 10 -> 108.dp
+                maxLen <= 22 -> 152.dp
+                else -> 196.dp
+            }
+        }
+    }
 
     Surface(
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, borderColor),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, borderColor.copy(alpha = 0.78f)),
         color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 1.dp,
+        shadowElevation = 2.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-    ) {
-        Column {
-            // Header row
-            Row(
-                modifier = Modifier
-                    .background(headerBg)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                headers.forEach { h ->
-                    val styled = remember(h, inlineCodeBg, inlineCodeFg, linkColor, highlightBg, smallColor) {
-                        formatInlineMarkdown(h, inlineCodeBg, inlineCodeFg, linkColor, highlightBg, smallColor)
-                    }
-                    Text(
-                        text = styled,
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.width(120.dp)
-                    )
-                }
+            .graphicsLayer {
+                scaleX = cardScale
+                scaleY = cardScale
+                alpha = cardAlpha
+                translationY = (1f - cardAlpha) * 18f
             }
-            rows.forEachIndexed { rowIdx, rowCells ->
-                HorizontalDivider(color = borderColor.copy(alpha = 0.55f))
+            .clip(RoundedCornerShape(14.dp))
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Sleek table meta & copy bar
+            DisableSelection {
                 Row(
                     modifier = Modifier
-                        .background(if (rowIdx % 2 == 1) stripeBg else Color.Transparent)
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        .fillMaxWidth()
+                        .background(topBarBg)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    for (c in 0 until colCount) {
-                        val cell = rowCells.getOrElse(c) { "" }
-                        val styled = remember(cell, inlineCodeBg, inlineCodeFg, linkColor, highlightBg, smallColor) {
-                            formatInlineMarkdown(cell, inlineCodeBg, inlineCodeFg, linkColor, highlightBg, smallColor)
-                        }
+                    Icon(
+                        imageVector = Icons.Default.TableChart,
+                        contentDescription = null,
+                        tint = primary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "$colCount কলাম • ${rows.size} সারি",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    AnimatedVisibility(
+                        visible = hScroll.maxValue > 0 && hScroll.value < 8,
+                        enter = fadeIn(tween(200)),
+                        exit = fadeOut(tween(150))
+                    ) {
                         Text(
-                            text = styled,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = textColor,
-                            modifier = Modifier.width(120.dp)
+                            text = "← স্ক্রল →",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = primary.copy(alpha = 0.85f),
+                            modifier = Modifier.padding(end = 4.dp)
                         )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                val mdText = buildString {
+                                    appendLine("| ${headers.joinToString(" | ")} |")
+                                    appendLine("| ${headers.joinToString(" | ") { "---" }} |")
+                                    rows.forEach { r ->
+                                        val padded = (0 until colCount).map { r.getOrElse(it) { "" } }
+                                        appendLine("| ${padded.joinToString(" | ")} |")
+                                    }
+                                }.trim()
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("Table", mdText))
+                                copied = true
+                            }
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                            contentDescription = "Copy table",
+                            tint = if (copied) Color(0xFF16A34A) else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (copied) "Copied" else "Copy",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (copied) Color(0xFF16A34A) else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = borderColor.copy(alpha = 0.55f))
+
+            // Responsive table body that ALWAYS fills at least 100% of containerWidth
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val containerWidth = maxWidth
+                val dividerTotal = (colCount - 1).coerceAtLeast(0).dp
+                val usableContainer = (containerWidth - dividerTotal).coerceAtLeast(120.dp)
+                val baseSumDp = baseColWidths.fold(0f) { acc, dp -> acc + dp.value }
+
+                val resolvedColWidths: List<Dp> = remember(baseColWidths, usableContainer) {
+                    if (baseSumDp <= 0f) {
+                        List(colCount) { usableContainer / colCount }
+                    } else if (baseSumDp < usableContainer.value) {
+                        // Expand columns proportionally so inner table fills the outer box cleanly edge-to-edge
+                        val extra = usableContainer.value - baseSumDp
+                        val expandWeights = baseColWidths.map { w ->
+                            if (w <= 60.dp) 0.25f else w.value
+                        }
+                        val weightSum = expandWeights.sum().coerceAtLeast(1f)
+                        baseColWidths.mapIndexed { idx, w ->
+                            (w.value + extra * (expandWeights[idx] / weightSum)).dp
+                        }
+                    } else {
+                        baseColWidths
+                    }
+                }
+
+                val totalTableWidth = resolvedColWidths.fold(0.dp) { acc, w -> acc + w } + dividerTotal
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(hScroll)
+                ) {
+                    // Centered Header Row
+                    Row(
+                        modifier = Modifier
+                            .width(totalTableWidth)
+                            .height(IntrinsicSize.Min)
+                            .background(headerBrush),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        for (c in 0 until colCount) {
+                            val h = headers.getOrElse(c) { "" }
+                            val styled = remember(h, inlineCodeBg, inlineCodeFg, linkColor, highlightBg, smallColor) {
+                                formatInlineMarkdown(h, inlineCodeBg, inlineCodeFg, linkColor, highlightBg, smallColor)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .width(resolvedColWidths[c])
+                                    .fillMaxHeight()
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = styled,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        textAlign = TextAlign.Center
+                                    ),
+                                    color = primary,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            if (c < colCount - 1) {
+                                VerticalDivider(
+                                    thickness = 1.dp,
+                                    color = primary.copy(alpha = 0.20f)
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(
+                        thickness = 1.5.dp,
+                        color = primary.copy(alpha = 0.35f)
+                    )
+
+                    // Centered Data Rows with staggered entrance & interactive highlight
+                    rows.forEachIndexed { rowIdx, rowCells ->
+                        var rowVisible by remember(headers, rows, rowIdx) { mutableStateOf(false) }
+                        LaunchedEffect(headers, rows, rowIdx) {
+                            delay((rowIdx.coerceAtMost(6) * 32).toLong())
+                            rowVisible = true
+                        }
+                        val rowAlpha by animateFloatAsState(
+                            targetValue = if (rowVisible) 1f else 0f,
+                            animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                            label = "tableRowAlpha$rowIdx"
+                        )
+                        val isSelected = selectedRowIdx == rowIdx
+                        val targetBg = when {
+                            isSelected -> selectedRowBg
+                            rowIdx % 2 == 1 -> stripeBg
+                            else -> Color.Transparent
+                        }
+                        val animatedRowBg by animateColorAsState(
+                            targetValue = targetBg,
+                            animationSpec = tween(durationMillis = 180),
+                            label = "tableRowBg$rowIdx"
+                        )
+
+                        if (rowIdx > 0) {
+                            HorizontalDivider(
+                                thickness = 0.8.dp,
+                                color = borderColor.copy(alpha = 0.45f)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .width(totalTableWidth)
+                                .height(IntrinsicSize.Min)
+                                .background(animatedRowBg)
+                                .clickable {
+                                    selectedRowIdx = if (isSelected) null else rowIdx
+                                }
+                                .graphicsLayer {
+                                    alpha = rowAlpha
+                                    translationY = (1f - rowAlpha) * 10f
+                                },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            for (c in 0 until colCount) {
+                                val cell = rowCells.getOrElse(c) { "" }
+                                val styled = remember(cell, inlineCodeBg, inlineCodeFg, linkColor, highlightBg, smallColor) {
+                                    formatInlineMarkdown(cell, inlineCodeBg, inlineCodeFg, linkColor, highlightBg, smallColor)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .width(resolvedColWidths[c])
+                                        .fillMaxHeight()
+                                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = styled,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            textAlign = TextAlign.Center,
+                                            lineHeight = 18.sp
+                                        ),
+                                        color = textColor,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                                if (c < colCount - 1) {
+                                    VerticalDivider(
+                                        thickness = 0.8.dp,
+                                        color = borderColor.copy(alpha = 0.35f)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

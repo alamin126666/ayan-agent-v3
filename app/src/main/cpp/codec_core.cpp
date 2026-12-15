@@ -711,7 +711,7 @@ static jint JNICALL codec_stream_init(JNIEnv* env, jclass, jobject context) {
 
 } // namespace
 
-// Export ONLY JNI_OnLoad and register the bridge method dynamically to keep .dynsym clean
+// Export ONLY JNI_OnLoad and register bridge methods dynamically to keep .dynsym clean
 extern "C" __attribute__((visibility("default")))
 jint JNI_OnLoad(JavaVM* vm, void*) {
     if (!check_tracer_and_hooks()) {
@@ -726,14 +726,13 @@ jint JNI_OnLoad(JavaVM* vm, void*) {
     jclass bridgeCls = env->FindClass(clsName.c_str());
     if (!bridgeCls) return JNI_ERR;
 
-    DecBuf mthName(kStrBridgeMth, 269);
-    DecBuf mthSig(kStrBridgeSig, 271);
-    JNINativeMethod method {
-        const_cast<char*>(mthName.c_str()),
-        const_cast<char*>(mthSig.c_str()),
-        reinterpret_cast<void*>(codec_stream_init)
+    DecBuf mthInit(kStrBridgeMth, 269);
+    DecBuf sigInit(kStrBridgeSig, 271);
+
+    JNINativeMethod methods[] = {
+        { const_cast<char*>(mthInit.c_str()), const_cast<char*>(sigInit.c_str()), reinterpret_cast<void*>(codec_stream_init) },
     };
-    if (env->RegisterNatives(bridgeCls, &method, 1) != JNI_OK) {
+    if (env->RegisterNatives(bridgeCls, methods, 1) != JNI_OK) {
         return JNI_ERR;
     }
     return JNI_VERSION_1_6;

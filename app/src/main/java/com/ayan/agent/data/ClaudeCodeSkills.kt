@@ -3,6 +3,8 @@ package com.ayan.agent.data
 import android.content.Context
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
 import java.io.File
 import java.util.Locale
 
@@ -179,6 +181,69 @@ object ClaudeCodeSkills {
                 2. Never hardcode secrets or API keys; read from environment variables and document placeholders in `.env.example`.
                 3. Use parameterized DB queries and proper error logging without leaking stacktraces in production responses.
             """.trimIndent()
+        ),
+        ClaudeSkill(
+            id = "browser-automation",
+            name = "Chrome Browser & DevTools Automation",
+            category = "Browser",
+            summary = "Control the built-in Chrome Android browser & complete DevTools (Elements, Console, Sources, Network, Storage).",
+            triggers = listOf(
+                "browser", "browse", "chrome", "url", "website", "webpage", "devtools", "console", "network", "sources",
+                "click", "scrape", "dom", "ব্রাউজার", "ক্রোম", "ভিজিট", "ওয়েবসাইট", "ওয়েবসাইট", "ডেভটুলস", "সোর্স", "ইনস্পেক্ট"
+            ),
+            instructions = """
+                1. Use `browser_navigate(url)` to open websites inside the session's live Chrome browser tab.
+                2. Inspect content & interactive selectors with `browser_read_page()` before clicking or typing.
+                3. Interact cleanly using `browser_click(target)`, `browser_type(selector, text, submit)`, `browser_scroll(direction)`, or `browser_eval_js(script)`.
+                4. Debug runtime errors, failed fetch/XHR requests, live HTML/JS/CSS source files, DOM trees, or cookies/localStorage via `browser_devtools(section)` (`all`, `console`, `network`, `sources`, `elements`, `storage`).
+            """.trimIndent(),
+            source = "anthropics/skills"
+        ),
+        ClaudeSkill(
+            id = "apk-reverse-engineering",
+            name = "APK Reverse Engineering & Modding",
+            category = "Android RE (Open-Source)",
+            summary = "Open-source APK inspection, decompilation, AndroidManifest auditing & resource modding via apktool, jadx, and aapt2.",
+            triggers = listOf(
+                "apk", "mod", "modding", "reverse", "reverse engineering", "apktool", "jadx", "aapt2", "decompile",
+                "manifest", "resources.arsc", "এপিকে", "মোড", "মড", "মোডিং", "রিভার্স", "ডিকম্পাইল"
+            ),
+            instructions = """
+                1. Call `read_skill("apk-reverse-engineering")` before starting any APK inspection or modification task.
+                2. Start with non-destructive inspection (`aapt2 dump badging`, `apksigner verify --print-certs`) before decoding with `apktool d` or `jadx`.
+                3. Keep changes strictly for authorized/own-app engineering, debugging, localization, or resource customization.
+            """.trimIndent(),
+            source = "open-source/android-re"
+        ),
+        ClaudeSkill(
+            id = "smali-elf-analysis",
+            name = "Smali Bytecode & ELF Analysis",
+            category = "Android RE (Open-Source)",
+            summary = "Dalvik smali disassembly/assembly (baksmali/smali), multi-dex layout, and native .so ELF inspection (readelf/objdump/nm).",
+            triggers = listOf(
+                "smali", "baksmali", "dex", "dalvik", "elf", ".so", "readelf", "objdump", "nm", "jni",
+                "স্মালি", "ডেক্স", "নেটিভ"
+            ),
+            instructions = """
+                1. Call `read_skill("smali-elf-analysis")` for smali register/opcode rules and native ELF inspection commands (`readelf`, `nm`, `strings`, `llvm-objdump`).
+                2. Always check `.locals` counts, 4-bit register limits (`v0..v15`), and multi-dex boundaries before editing smali.
+            """.trimIndent(),
+            source = "open-source/android-re"
+        ),
+        ClaudeSkill(
+            id = "apk-build-sign",
+            name = "APK Rebuild, Zipalign & Signing",
+            category = "Android RE (Open-Source)",
+            summary = "Rebuild APK with apktool b, run 4-byte/16KB zipalign, manage keystores with keytool, and sign/verify with apksigner.",
+            triggers = listOf(
+                "apksigner", "zipalign", "jarsigner", "keystore", "keytool", "sign apk", "rebuild apk",
+                "সাইন", "কিস্টোর", "এপিকে বিল্ড"
+            ),
+            instructions = """
+                1. Call `read_skill("apk-build-sign")` before rebuilding or signing an APK.
+                2. Always run `zipalign -p -f -v 4` BEFORE `apksigner sign`, then confirm with `apksigner verify --verbose --print-certs`.
+            """.trimIndent(),
+            source = "open-source/android-re"
         ),
         ClaudeSkill(
             id = "academy-guide",
@@ -420,19 +485,69 @@ object ClaudeCodeSkills {
         return LEGACY_SKILL_ALIASES[clean] ?: clean
     }
 
-    fun allAvailableSkills(workspaceSkills: List<ClaudeSkill> = emptyList()): List<ClaudeSkill> {
-        if (workspaceSkills.isEmpty()) return builtInSkills
+    private data class CatalogSkillDto(
+        val id: String = "",
+        val name: String = "",
+        val category: String = "Productivity & Tools",
+        val summary: String = "",
+        val triggers: List<String> = emptyList(),
+        val source: String = "github"
+    )
+
+    private val catalogGson = Gson()
+
+    @Volatile
+    private var cachedCatalogSkills: List<ClaudeSkill>? = null
+
+    fun ensureCatalogLoaded(context: Context): List<ClaudeSkill> {
+        cachedCatalogSkills?.let { return it }
+        val loaded = runCatching {
+            val jsonText = context.assets.open("skills_catalog.json")
+                .bufferedReader(Charsets.UTF_8)
+                .use { it.readText() }
+            val listType = object : TypeToken<List<CatalogSkillDto>>() {}.type
+            val dtos: List<CatalogSkillDto> = catalogGson.fromJson(jsonText, listType) ?: emptyList()
+            dtos.mapNotNull { dto ->
+                val cleanId = dto.id.trim()
+                if (cleanId.isEmpty()) return@mapNotNull null
+                ClaudeSkill(
+                    id = cleanId,
+                    name = dto.name.ifBlank { cleanId },
+                    category = dto.category.ifBlank { "Open-Source" },
+                    summary = dto.summary.ifBlank { "Open-source agent skill from ${dto.source}" },
+                    triggers = dto.triggers,
+                    instructions = "Open-source GitHub skill from ${dto.source}. Call `read_skill(\"$cleanId\")` to read the complete SKILL.md guide before applying it.",
+                    source = dto.source.ifBlank { "github" }
+                )
+            }
+        }.getOrDefault(emptyList())
+        if (loaded.isNotEmpty()) {
+            cachedCatalogSkills = loaded
+        }
+        return loaded
+    }
+
+    fun allAvailableSkills(
+        workspaceSkills: List<ClaudeSkill> = emptyList(),
+        context: Context? = null
+    ): List<ClaudeSkill> {
+        val catalog = if (context != null) ensureCatalogLoaded(context) else cachedCatalogSkills.orEmpty()
         val wsById = workspaceSkills.associateBy { it.id.lowercase(Locale.US) }
-        val merged = builtInSkills.map { builtIn ->
-            wsById[builtIn.id.lowercase(Locale.US)] ?: builtIn
-        }.toMutableList()
-        val existingIds = merged.map { it.id.lowercase(Locale.US) }.toSet()
-        workspaceSkills.forEach { ws ->
-            if (ws.id.lowercase(Locale.US) !in existingIds) {
-                merged.add(ws)
+        val merged = LinkedHashMap<String, ClaudeSkill>(builtInSkills.size + catalog.size + workspaceSkills.size)
+        builtInSkills.forEach { sk ->
+            val key = sk.id.lowercase(Locale.US)
+            merged[key] = wsById[key] ?: sk
+        }
+        catalog.forEach { sk ->
+            val key = sk.id.lowercase(Locale.US)
+            if (!merged.containsKey(key)) {
+                merged[key] = wsById[key] ?: sk
             }
         }
-        return merged
+        workspaceSkills.forEach { ws ->
+            merged[ws.id.lowercase(Locale.US)] = ws
+        }
+        return merged.values.toList()
     }
 
     fun findSkillByName(name: String, workspaceSkills: List<ClaudeSkill> = emptyList()): ClaudeSkill? {
@@ -726,11 +841,15 @@ object ClaudeCodeSkills {
             "design", "ui", "ux", "layout", "screen", "button", "card", "navbar", "website", "web",
             "app ", "feature", "plan", "todo", "audit", "review", "security", "pdf", "xlsx", "excel",
             "csv", "docx", "word", "pptx", "slide", "skill", "claude.md", "continue", "proceed",
-            ".kt", ".java", ".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".json", ".xml",
+            "browser", "browse", "chrome", "url", "http://", "https://", "visit", "devtools", "dom", "console", "sources", "webpage",
+            "apk", "mod", "modding", "reverse", "smali", "jadx", "apktool", "decompile", "apksigner", "zipalign",
+            ".kt", ".java", ".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".json", ".xml", ".smali", ".apk",
             ".md", ".sh", ".gradle", "```", "\\",
             "কোড", "ফাইল", "ফোল্ডার", "প্রজেক্ট", "গিটহাব", "রিপো", "রিপোজিটরি", "বানাও", "বানিয়ে", "তৈরি", "লিখো", "লেখো", "এডিট", "আপডেট",
             "ফিক্স", "ঠিক কর", "বাগ", "এরর", "সমস্যা", "ক্র্যাশ", "ল্যাগ", "অপটিমাইজ", "রিফ্যাক্টর",
             "টেস্ট", "চেক", "যাচাই", "রিভিউ", "অডিট", "ডিজাইন", "অ্যাপ", "ওয়েবসাইট", "ওয়েবসাইট",
+            "ব্রাউজার", "ক্রোম", "ভিজিট", "ওয়েবপেজ", "ওয়েবপেজ", "লিংক", "সোর্স",
+            "এপিকে", "মোড", "মোডিং", "রিভার্স", "ডিকম্পাইল", "স্মালি",
             "সার্ভার", "ডাটাবেজ", "এপিআই", "টার্মিনাল", "টার্মাক্স", "কমান্ড", "ইনস্টল", "স্ক্রিপ্ট",
             "প্ল্যান", "পরিকল্পনা", "স্কিল", "স্কেল", "পিডিএফ", "এক্সেল", "স্লাইড", "ডকুমেন্ট",
             "বানিয়ে দাও", "করে দাও", "দেখো", "পড়ো", "পড়ো", "খোঁজো", "খুঁজে বের", "চালিয়ে",
@@ -784,14 +903,27 @@ object ClaudeCodeSkills {
      * Full `SKILL.md` and companion scripts/docs are loaded on demand via `read_skill`.
      */
     fun buildAllSkillsMemoryDigest(allSkills: List<ClaudeSkill>): String = buildString {
-        appendLine("Tip: Call `read_skill(skill_name)` before executing any specialized domain task to load the full SKILL.md & companion script paths.")
-        allSkills.forEach { sk ->
-            appendLine("- **${sk.name}** (`${sk.id}`) [${sk.category}]: ${sk.summary}")
-            if (sk.source != "built-in" && sk.source != "anthropics/skills") {
-                appendLine(sk.instructions.take(600))
+        appendLine("Tip: ${allSkills.size} skills installed (Built-in + Anthropics + Open-Source GitHub). Call `read_skill(skill_name)` before executing specialized tasks to load full SKILL.md & companion scripts.")
+        val coreAndWorkspace = allSkills.filter {
+            it.source == "built-in" || it.source == "anthropics/skills" || it.category == "Workspace Skill"
+        }
+        coreAndWorkspace.forEach { sk ->
+            appendLine("- **${sk.name}** (`${sk.id}`) [${sk.category}]: ${sk.summary.take(90)}")
+            if (sk.category == "Workspace Skill") {
+                appendLine(sk.instructions.take(400))
             }
         }
-    }.trim()
+        val githubCatalog = allSkills.filter {
+            it.source != "built-in" && it.source != "anthropics/skills" && it.category != "Workspace Skill"
+        }
+        if (githubCatalog.isNotEmpty()) {
+            appendLine("\nOpen-Source GitHub Skills Catalog (${githubCatalog.size} skills — readable anytime via `read_skill(id)`):")
+            githubCatalog.groupBy { it.category }.forEach { (cat, list) ->
+                val ids = list.joinToString(", ") { it.id }
+                appendLine("- **$cat (${list.size})**: $ids")
+            }
+        }
+    }.trim().take(8500)
 
     fun loadBundledSkillMarkdown(
         context: Context,
@@ -801,15 +933,25 @@ object ClaudeCodeSkills {
         val canonical = canonicalSkillId(skillId)
         val cleanSub = subFile.trim().trim('/').replace('\\', '/')
         if (cleanSub.isEmpty() || cleanSub.contains("..")) return null
-        val assetPath = "anthropics_skills/$canonical/$cleanSub"
-        return runCatching {
-            context.assets.open(assetPath).bufferedReader(Charsets.UTF_8).use { it.readText() }
-        }.getOrNull()
+        val candidates = listOf(
+            "anthropics_skills/$canonical/$cleanSub",
+            "agent_skills/$canonical/$cleanSub"
+        )
+        for (assetPath in candidates) {
+            val txt = runCatching {
+                context.assets.open(assetPath).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            }.getOrNull()
+            if (txt != null) return txt
+        }
+        return null
     }
 
     fun listBundledSkillExtraFiles(context: Context, skillId: String, maxFiles: Int = 35): List<String> {
         val canonical = canonicalSkillId(skillId)
-        val base = "anthropics_skills/$canonical"
+        val candidateBases = listOf("anthropics_skills/$canonical", "agent_skills/$canonical")
+        val base = candidateBases.firstOrNull { path ->
+            runCatching { !context.assets.list(path).isNullOrEmpty() }.getOrDefault(false)
+        } ?: return emptyList()
         val out = mutableListOf<String>()
         fun walkAssets(relPrefix: String) {
             if (out.size >= maxFiles) return
@@ -852,8 +994,8 @@ object ClaudeCodeSkills {
     }
 
     /**
-     * Materializes all active Claude Code & anthropics/skills as readable SKILL.md (and companion
-     * scripts/references) inside the in-app Termux/runtime skills directory.
+     * Materializes all active Claude Code, anthropics/skills, and curated GitHub skills as readable
+     * SKILL.md files inside `~/.ayan_agent/skills/`. Uses a version marker to avoid redundant I/O on every turn.
      */
     fun syncSkillsToAppCache(context: Context, allSkills: List<ClaudeSkill>): File? {
         return runCatching {
@@ -863,28 +1005,46 @@ object ClaudeCodeSkills {
                 context.filesDir
             }
             val skillsRoot = File(baseHome, ".ayan_agent/skills").apply { mkdirs() }
-            val bundledAssetDirs = runCatching { context.assets.list("anthropics_skills")?.toSet() }.getOrNull().orEmpty()
+            val marker = File(skillsRoot, ".skills_synced_v3")
+            val expectedSig = "${allSkills.size}"
+            if (marker.exists() &&
+                runCatching { marker.readText(Charsets.UTF_8).trim() }.getOrNull() == expectedSig &&
+                File(skillsRoot, "browser-automation/SKILL.md").exists() &&
+                File(skillsRoot, "apk-reverse-engineering/SKILL.md").exists()
+            ) {
+                return@runCatching skillsRoot
+            }
+
+            val anthropicAssetDirs = runCatching { context.assets.list("anthropics_skills")?.toSet() }.getOrNull().orEmpty()
+            val githubAssetDirs = runCatching { context.assets.list("agent_skills")?.toSet() }.getOrNull().orEmpty()
             allSkills.forEach { sk ->
                 val dir = File(skillsRoot, sk.id).apply { mkdirs() }
-                if (sk.id in bundledAssetDirs) {
-                    copyAssetTreeToDir(context, "anthropics_skills/${sk.id}", dir)
-                } else {
-                    val mdFile = File(dir, "SKILL.md")
-                    val body = buildString {
-                        appendLine("---")
-                        appendLine("name: ${sk.name}")
-                        appendLine("description: ${sk.summary}")
-                        appendLine("category: ${sk.category}")
-                        appendLine("source: ${sk.source}")
-                        appendLine("---")
-                        appendLine()
-                        appendLine(sk.instructions)
+                when {
+                    sk.id in anthropicAssetDirs -> {
+                        copyAssetTreeToDir(context, "anthropics_skills/${sk.id}", dir)
                     }
-                    if (!mdFile.exists() || mdFile.readText(Charsets.UTF_8) != body) {
-                        mdFile.writeText(body, Charsets.UTF_8)
+                    sk.id in githubAssetDirs -> {
+                        copyAssetTreeToDir(context, "agent_skills/${sk.id}", dir)
+                    }
+                    else -> {
+                        val mdFile = File(dir, "SKILL.md")
+                        val body = buildString {
+                            appendLine("---")
+                            appendLine("name: ${sk.name}")
+                            appendLine("description: ${sk.summary}")
+                            appendLine("category: ${sk.category}")
+                            appendLine("source: ${sk.source}")
+                            appendLine("---")
+                            appendLine()
+                            appendLine(sk.instructions)
+                        }
+                        if (!mdFile.exists() || mdFile.readText(Charsets.UTF_8) != body) {
+                            mdFile.writeText(body, Charsets.UTF_8)
+                        }
                     }
                 }
             }
+            marker.writeText(expectedSig, Charsets.UTF_8)
             skillsRoot
         }.getOrNull()
     }

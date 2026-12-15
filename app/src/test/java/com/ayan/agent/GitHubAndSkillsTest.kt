@@ -2,9 +2,11 @@ package com.ayan.agent
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import com.ayan.agent.data.AgentIntent
 import com.ayan.agent.data.ClaudeCodeSkills
 import com.ayan.agent.data.SettingsStore
 import com.ayan.agent.data.WorkspaceTools
+import com.ayan.agent.data.browser.SessionBrowserManager
 import com.ayan.agent.data.github.GitHubClient
 import com.ayan.agent.data.github.GitHubConnector
 import com.ayan.agent.data.github.GitHubTokenPollResult
@@ -44,17 +46,24 @@ class GitHubAndSkillsTest {
         "theme-factory",
         "web-artifacts-builder",
         "webapp-testing",
-        "xlsx"
+        "xlsx",
+        "browser-automation"
+    )
+
+    private val expectedApkSkillIds = listOf(
+        "apk-reverse-engineering",
+        "smali-elf-analysis",
+        "apk-build-sign"
     )
 
     @Test
-    fun all28SkillsAnd19AnthropicAssetsAreBundledAndReadable() = runBlocking {
+    fun all32SkillsAnd20AnthropicAssetsAreBundledAndReadable() = runBlocking {
         val app = ApplicationProvider.getApplicationContext<Application>()
 
-        assertEquals(28, ClaudeCodeSkills.builtInSkills.size)
+        assertEquals(32, ClaudeCodeSkills.builtInSkills.size)
         val builtInIds = ClaudeCodeSkills.builtInSkills.map { it.id }.toSet()
 
-        expectedAnthropicSkillIds.forEach { id ->
+        (expectedAnthropicSkillIds + expectedApkSkillIds).forEach { id ->
             assertTrue("Missing skill id: $id", id in builtInIds)
             val md = ClaudeCodeSkills.loadBundledSkillMarkdown(app, id)
             assertNotNull("Missing SKILL.md asset for $id", md)
@@ -67,10 +76,10 @@ class GitHubAndSkillsTest {
         assertEquals("docx", ClaudeCodeSkills.findSkillByName("docx-document", ClaudeCodeSkills.builtInSkills)?.id)
         assertEquals("pptx", ClaudeCodeSkills.findSkillByName("pptx-presentation", ClaudeCodeSkills.builtInSkills)?.id)
 
-        // Sync creates all 28 skill directories in app storage
+        // Sync creates all skill directories in app storage
         val cachedDir = ClaudeCodeSkills.syncSkillsToAppCache(app, ClaudeCodeSkills.builtInSkills)
         assertNotNull(cachedDir)
-        expectedAnthropicSkillIds.forEach { id ->
+        (expectedAnthropicSkillIds + expectedApkSkillIds).forEach { id ->
             assertTrue("Synced SKILL.md missing for $id", File(cachedDir, "$id/SKILL.md").exists())
         }
     }
@@ -102,6 +111,57 @@ class GitHubAndSkillsTest {
         )
         assertTrue(pdfFormsRes.success)
         assertTrue(pdfFormsRes.outputForModel.contains("FORMS.md"))
+
+        val browserSkillRes = WorkspaceTools.executeTool(
+            app, null, null, "read_skill", """{"skill_name":"browser-automation"}"""
+        )
+        assertTrue(browserSkillRes.success)
+        assertTrue(browserSkillRes.outputForModel.contains("browser_navigate"))
+    }
+
+    @Test
+    fun openSourceGitHubSkillsCatalogHasOver100ReadableSkillsAndBrowserToolsAreRegistered() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val loadedCatalog = ClaudeCodeSkills.ensureCatalogLoaded(app)
+        assertTrue("Expected 100+ catalog skills, got ${loadedCatalog.size}", loadedCatalog.size >= 100)
+
+        val allSkills = ClaudeCodeSkills.allAvailableSkills(context = app)
+        assertTrue("Expected 129+ total skills, got ${allSkills.size}", allSkills.size >= 129)
+
+        val firstCatalog = loadedCatalog.first()
+        val catalogSkillRes = WorkspaceTools.executeTool(
+            app, null, null, "read_skill", """{"skill_name":"${firstCatalog.id}"}"""
+        )
+        assertTrue("Failed reading catalog skill ${firstCatalog.id}", catalogSkillRes.success)
+        assertTrue(catalogSkillRes.outputForModel.trim().length > 40)
+
+        val expectedBrowserTools = setOf(
+            "browser_navigate",
+            "browser_read_page",
+            "browser_click",
+            "browser_type",
+            "browser_scroll",
+            "browser_eval_js",
+            "browser_devtools"
+        )
+        val noWsToolNames = WorkspaceTools.noWorkspaceToolSpecs.map { it.name }.toSet()
+        val fullToolNames = WorkspaceTools.fullAgentToolSpecs.map { it.name }.toSet()
+        expectedBrowserTools.forEach { toolName ->
+            assertTrue("Missing $toolName in noWorkspaceToolSpecs", toolName in noWsToolNames)
+            assertTrue("Missing $toolName in fullAgentToolSpecs", toolName in fullToolNames)
+        }
+
+        assertEquals(
+            AgentIntent.CODING_TASK,
+            ClaudeCodeSkills.classifyPromptIntent("browser diye example.com kholo")
+        )
+
+        val browserCtrl = SessionBrowserManager.forSession("unit-test-browser-session")
+        assertEquals("https://example.com", browserCtrl.normalizeUserInputToUrl("example.com"))
+        assertTrue(
+            browserCtrl.normalizeUserInputToUrl("android compose tutorial")
+                .startsWith("https://www.google.com/search?q=")
+        )
     }
 
     @Test

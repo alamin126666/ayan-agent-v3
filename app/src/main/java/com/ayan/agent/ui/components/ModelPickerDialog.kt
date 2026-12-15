@@ -22,13 +22,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -45,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,6 +59,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -62,7 +71,6 @@ import com.ayan.agent.data.provider.ModelInfo
 import com.ayan.agent.data.provider.ModelTypeFilter
 import com.ayan.agent.data.provider.OllamaConnectStage
 import com.ayan.agent.data.provider.OllamaConnector
-import com.ayan.agent.data.provider.POPULAR_FREE_MODELS
 import com.ayan.agent.data.provider.POPULAR_OLLAMA_MODELS
 import com.ayan.agent.data.provider.ProviderConfig
 import com.ayan.agent.data.provider.popularModelsForProvider
@@ -557,10 +565,14 @@ fun ProviderPickerDialog(
     selectedProviderId: String,
     keyCounts: Map<String, Int>,
     ollamaConnected: Boolean = false,
+    baUnlimitedUnlocked: Boolean = false,
+    onUnlockBaUnlimited: (suspend (String) -> Boolean)? = null,
     onConnectOllama: (() -> Unit)? = null,
     onSelectProvider: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var showBaPasswordDialog by remember { mutableStateOf(false) }
+
     Dialog(onDismissRequest = onDismiss) {
         Surface(
             shape = RoundedCornerShape(20.dp),
@@ -586,12 +598,13 @@ fun ProviderPickerDialog(
                 val pickerCtx = LocalContext.current
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.heightIn(max = 360.dp)
+                    modifier = Modifier.heightIn(max = 380.dp)
                 ) {
                     items(providers, key = { it.id }) { p ->
                         val selected = p.id == selectedProviderId
                         val keysCount = keyCounts[p.id] ?: 0
                         val keyUrl = p.resolvedApiKeyUrl()
+                        val isBaLocked = p.id == "ba_unlimited" && !baUnlimitedUnlocked
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -601,18 +614,38 @@ fun ProviderPickerDialog(
                                     else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
                                 )
                                 .clickable {
-                                    onSelectProvider(p.id)
-                                    onDismiss()
+                                    if (isBaLocked) {
+                                        showBaPasswordDialog = true
+                                    } else {
+                                        onSelectProvider(p.id)
+                                        onDismiss()
+                                    }
                                 }
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                                .testTag("provider_picker_item_${p.id}"),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = p.name,
-                                    style = MaterialTheme.typography.titleMedium
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = p.name,
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    if (isBaLocked) {
+                                        Icon(
+                                            Icons.Default.Lock,
+                                            contentDescription = "Locked",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
                                 val subtitle = when {
+                                    isBaLocked -> "পাসওয়ার্ড প্রোটেক্টেড — ব্যবহার করতে আনলক করুন"
+                                    p.id == "ba_unlimited" -> "আনলক করা • ${p.freeTierNote}"
                                     p.id == "ollama" && ollamaConnected -> "Connected • ${p.baseUrl}"
                                     !p.requiresApiKey && keysCount > 0 -> "$keysCount টি optional key • ${p.baseUrl}"
                                     !p.requiresApiKey -> "API key লাগে না • ${p.baseUrl}"
@@ -622,7 +655,11 @@ fun ProviderPickerDialog(
                                 Text(
                                     text = subtitle,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (!p.requiresApiKey || keysCount > 0) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = when {
+                                        isBaLocked -> MaterialTheme.colorScheme.error
+                                        !p.requiresApiKey || keysCount > 0 -> SuccessGreen
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -640,7 +677,14 @@ fun ProviderPickerDialog(
                                     )
                                 }
                             }
-                            if (p.id == "ollama" && !ollamaConnected && onConnectOllama != null) {
+                            if (isBaLocked) {
+                                OutlinedButton(
+                                    onClick = { showBaPasswordDialog = true },
+                                    modifier = Modifier.testTag("provider_picker_unlock_ba_button")
+                                ) {
+                                    Text("Unlock")
+                                }
+                            } else if (p.id == "ollama" && !ollamaConnected && onConnectOllama != null) {
                                 OutlinedButton(
                                     onClick = {
                                         onSelectProvider(p.id)
@@ -668,4 +712,120 @@ fun ProviderPickerDialog(
             }
         }
     }
+
+    if (showBaPasswordDialog) {
+        BaUnlimitedPasswordDialog(
+            onVerifyAndUnlock = { pass ->
+                onUnlockBaUnlimited?.invoke(pass) ?: false
+            },
+            onUnlocked = {
+                showBaPasswordDialog = false
+                onSelectProvider("ba_unlimited")
+                onDismiss()
+            },
+            onDismiss = { showBaPasswordDialog = false }
+        )
+    }
 }
+
+@Composable
+fun BaUnlimitedPasswordDialog(
+    onVerifyAndUnlock: suspend (String) -> Boolean,
+    onUnlocked: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var checking by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    AlertDialog(
+        onDismissRequest = { if (!checking) onDismiss() },
+        icon = {
+            Icon(
+                Icons.Default.Lock,
+                contentDescription = "Unlock BA UNLIMITED",
+                tint = MaterialTheme.colorScheme.primary
+            )
+        },
+        title = {
+            Text(
+                text = "BA UNLIMITED আনলক",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "এই প্রোভাইডারটি ব্যবহার করতে নির্ধারিত অ্যাক্সেস পাসওয়ার্ড দিন।",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = {
+                        password = it
+                        errorMsg = null
+                    },
+                    label = { Text("পাসওয়ার্ড") },
+                    singleLine = true,
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    trailingIcon = {
+                        IconButton(onClick = { showPassword = !showPassword }) {
+                            Icon(
+                                imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (showPassword) "Hide password" else "Show password"
+                            )
+                        }
+                    },
+                    isError = errorMsg != null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ba_unlimited_password_input")
+                )
+                if (!errorMsg.isNullOrBlank()) {
+                    Text(
+                        text = errorMsg.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = password.isNotBlank() && !checking,
+                onClick = {
+                    checking = true
+                    errorMsg = null
+                    scope.launch {
+                        val ok = runCatching { onVerifyAndUnlock(password) }.getOrDefault(false)
+                        checking = false
+                        if (ok) {
+                            onUnlocked()
+                        } else {
+                            errorMsg = "পাসওয়ার্ড সঠিক নয়।"
+                        }
+                    }
+                },
+                modifier = Modifier.testTag("ba_unlimited_unlock_submit_button")
+            ) {
+                if (checking) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                } else {
+                    Text("আনলক করুন")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !checking, onClick = onDismiss) {
+                Text("বাতিল")
+            }
+        }
+    )
+}
+
+
+

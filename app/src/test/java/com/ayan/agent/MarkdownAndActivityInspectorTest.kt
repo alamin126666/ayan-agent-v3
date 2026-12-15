@@ -267,4 +267,73 @@ class MarkdownAndActivityInspectorTest {
             urlAnnotations
         )
     }
+
+    @Test
+    fun parseMarkdownBlocksHandlesHeadingPrefixedBoxTitleAndInlineClosingMarkers() {
+        val screenshotSample = """
+            1. **Game History** (গেম হিস্ট্রি)
+            2. **Chart** (চার্ট)
+            3. **My History** (মাই হিস্ট্রি)
+            ###:::review সম্পন্ন কাজের রিভিউ:::
+            **(a) কী কী কাজ সম্পন্ন হয়েছে:**
+            - Wingo পেজের নেভিগেশন বারে থাকা চতুর্থ ট্যাব "Follow Strategy" সম্পূর্ণ মুছে ফেলা হয়েছে।
+            - `isOpenFollow` শর্তসাপেক্ষ রেন্ডারিং কোডটি অপসারিত করা হয়েছে।
+            **(b) কোন ফাইলগুলো তৈরি/আপডেট হয়েছে:**
+            - `assets/js/index-D1tpwQHQ.js` — এডিট করা হয়েছে
+            এখন আপনার Wingo পেজে শুধু তিনটি ট্যাব দেখাবে, Follow Strategy ট্যাব আর আসবে না।:::
+
+            **ডেভেলপার ক্রেডিট:** Ayan Agent
+
+            ## :::fix বাগ সমাধান ও ভেরিফিকেশন
+            ```js
+            console.log(":::not-a-box:::");
+            ```
+            সব বাগ সমাধান সম্পন্ন হয়েছে।:::
+
+            :::success এক লাইনের সাকসেস বক্স!:::
+
+            :::info অতিরিক্ত নোট
+            পরবর্তী বক্স ঠিকভাবে কাজ করছে।
+            :::
+        """.trimIndent()
+
+        val blocks = parseMarkdownBlocks(screenshotSample)
+        val boxes = blocks.filterIsInstance<MarkdownBlock.BoxCard>()
+        assertEquals(4, boxes.size)
+
+        // 1. Screenshot review box
+        val reviewBox = boxes[0]
+        assertEquals("review", reviewBox.variant)
+        assertEquals("সম্পন্ন কাজের রিভিউ", reviewBox.title)
+        val reviewTailProse = reviewBox.blocks.filterIsInstance<MarkdownBlock.Prose>().last()
+        assertEquals("এখন আপনার Wingo পেজে শুধু তিনটি ট্যাব দেখাবে, Follow Strategy ট্যাব আর আসবে না।", reviewTailProse.text)
+
+        // Ensure no stray ###:::review or trailing ::: leaked into top-level prose/headings
+        val topProseTexts = blocks.filterIsInstance<MarkdownBlock.Prose>().joinToString("\n") { it.text }
+        val topHeadings = blocks.filterIsInstance<MarkdownBlock.Heading>().joinToString("\n") { it.text }
+        assertTrue(!topProseTexts.contains(":::"))
+        assertTrue(!topHeadings.contains(":::"))
+        assertTrue(topProseTexts.contains("ডেভেলপার ক্রেডিট"))
+
+        // 2. Heading-prefixed fix box containing a code fence + inline closing :::
+        val fixBox = boxes[1]
+        assertEquals("fix", fixBox.variant)
+        assertEquals("বাগ সমাধান ও ভেরিফিকেশন", fixBox.title)
+        val innerCode = fixBox.blocks.filterIsInstance<MarkdownBlock.Code>().firstOrNull()
+        assertEquals("js", innerCode?.language)
+        assertTrue(innerCode?.code?.contains(":::not-a-box:::") == true)
+        assertEquals("সব বাগ সমাধান সম্পন্ন হয়েছে।", fixBox.blocks.filterIsInstance<MarkdownBlock.Prose>().last().text)
+
+        // 3. Single-line closed box followed by another multiline box
+        val singleBox = boxes[2]
+        assertEquals("success", singleBox.variant)
+        assertEquals("সম্পন্ন হয়েছে", singleBox.title)
+        assertEquals("এক লাইনের সাকসেস বক্স!", singleBox.blocks.filterIsInstance<MarkdownBlock.Prose>().single().text)
+
+        // 4. Subsequent multiline box
+        val infoBox = boxes[3]
+        assertEquals("info", infoBox.variant)
+        assertEquals("অতিরিক্ত নোট", infoBox.title)
+        assertEquals("পরবর্তী বক্স ঠিকভাবে কাজ করছে।", infoBox.blocks.filterIsInstance<MarkdownBlock.Prose>().single().text)
+    }
 }

@@ -17,18 +17,21 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,9 +43,16 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.PermMedia
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -51,9 +61,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -68,16 +80,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.ayan.agent.R
-import com.ayan.agent.ui.theme.JetBrainsMonoFontFamily
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ayan.agent.InstallService
+import com.ayan.agent.R
 import com.ayan.agent.data.InstallResult
 import com.ayan.agent.data.InstallState
 import com.ayan.agent.data.RuntimeInstaller
@@ -85,6 +102,9 @@ import com.ayan.agent.data.RuntimeItem
 import com.ayan.agent.data.Runtimes
 import com.ayan.agent.data.SettingsStore
 import com.ayan.agent.data.TermuxBootstrap
+import com.ayan.agent.ui.components.M3TonalBannerCard
+import com.ayan.agent.ui.theme.JetBrainsMonoFontFamily
+import com.ayan.agent.ui.theme.SuccessGreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -92,8 +112,6 @@ import kotlinx.coroutines.launch
 
 class SetupViewModel(application: Application) : AndroidViewModel(application) {
     private val store = SettingsStore(application)
-    // The app context lets the installer run `pkg install` inside the
-    // proot'd Termux runtime when it is ready.
     private val installer = RuntimeInstaller(application)
 
     val states = mutableStateMapOf<String, InstallState>()
@@ -103,39 +121,103 @@ class SetupViewModel(application: Application) : AndroidViewModel(application) {
     /** কোন রানটাইম ইনস্টল করা হবে — default: সব চেক করা */
     val selectedRuntimes = mutableStateMapOf<String, Boolean>()
 
-    // ── Battery optimisation ──────────────────────────────────────────────────
-    /** true = battery opt IS on (bad for background install); UI shows a prompt. */
+    // ── Permission states ─────────────────────────────────────────────────────
+    /** All-files / legacy storage access. */
+    var storageGranted by mutableStateOf(false)
+        private set
+
+    /** Media permissions (READ_MEDIA_* on Android 13+, READ_EXTERNAL_STORAGE below). */
+    var mediaGranted by mutableStateOf(false)
+        private set
+
+    /** Microphone (RECORD_AUDIO) permission for voice input. */
+    var micGranted by mutableStateOf(false)
+        private set
+
+    /** Notifications (POST_NOTIFICATIONS on Android 13+, auto-granted below). */
+    var notifGranted by mutableStateOf(false)
+        private set
+
+    /** true = battery optimisation IS still enabled (needs exemption). */
     var batteryOptOn by mutableStateOf(false)
         private set
 
+    val batteryExemptGranted: Boolean
+        get() = !batteryOptOn
+
+    val grantedPermissionsCount: Int
+        get() = listOf(
+            storageGranted,
+            mediaGranted,
+            micGranted,
+            notifGranted,
+            batteryExemptGranted
+        ).count { it }
+
+    val totalPermissionsCount: Int
+        get() = 5
+
+    val allPermissionsGranted: Boolean
+        get() = storageGranted && mediaGranted && micGranted && notifGranted && batteryExemptGranted
+
     fun refreshBatteryOpt() {
         val app = getApplication<Application>()
-        val pm  = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-        batteryOptOn = !pm.isIgnoringBatteryOptimizations(app.packageName)
+        batteryOptOn = !hasBatteryOptimizationExemption(app)
     }
-    // ─────────────────────────────────────────────────────────────────────────
+
+    fun refreshStorageState() {
+        storageGranted = hasStorageAccess(getApplication())
+    }
+
+    fun refreshAllPermissions() {
+        val app = getApplication<Application>()
+        storageGranted = hasStorageAccess(app)
+        mediaGranted = hasMediaAccess(app)
+        micGranted = hasMicAccess(app)
+        notifGranted = hasNotificationAccess(app)
+        batteryOptOn = !hasBatteryOptimizationExemption(app)
+    }
+
+    fun pendingRuntimePermissions(context: Context = getApplication()): List<String> {
+        val missing = mutableListOf<String>()
+        if (!hasMicAccess(context)) {
+            missing += Manifest.permission.RECORD_AUDIO
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            listOf(
+                Manifest.permission.POST_NOTIFICATIONS,
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO
+            ).forEach { perm ->
+                if (!isPermGranted(context, perm)) missing += perm
+            }
+        } else {
+            if (!isPermGranted(context, Manifest.permission.READ_EXTERNAL_STORAGE)) {
+                missing += Manifest.permission.READ_EXTERNAL_STORAGE
+            }
+        }
+        return missing
+    }
 
     // ── InstallService binding ────────────────────────────────────────────────
-    /**
-     * When the user starts an install we hand the work to InstallService (a
-     * foreground service) so it survives the app being backgrounded. We bind
-     * back to it here and mirror its StateFlows into the ViewModel's own
-     * Compose state so the UI keeps updating while the app is in the foreground.
-     */
     private var serviceBound = false
 
     private val svcConn = object : ServiceConnection {
         override fun onServiceConnected(n: ComponentName?, b: IBinder?) {
             val svc = (b as InstallService.LocalBinder).service()
-            viewModelScope.launch { svc.states.collect   { map -> map.forEach { (k, v) -> states[k]   = v } } }
-            viewModelScope.launch { svc.progressF.collect{ map -> map.forEach { (k, v) -> progress[k] = v } } }
-            viewModelScope.launch { svc.log.collect      { lines ->
-                log.apply { clear(); addAll(lines.takeLast(80)) }
-            } }
+            viewModelScope.launch { svc.states.collect { map -> map.forEach { (k, v) -> states[k] = v } } }
+            viewModelScope.launch { svc.progressF.collect { map -> map.forEach { (k, v) -> progress[k] = v } } }
+            viewModelScope.launch {
+                svc.log.collect { lines ->
+                    log.apply { clear(); addAll(lines.takeLast(80)) }
+                }
+            }
             viewModelScope.launch { svc.isInstalling.collect { installing = it } }
-            viewModelScope.launch { svc.isDone.collect       { if (it) _allDone.value = true } }
-            viewModelScope.launch { svc.pkgMissing.collect   { pkgMissing = it } }
+            viewModelScope.launch { svc.isDone.collect { if (it) _allDone.value = true } }
+            viewModelScope.launch { svc.pkgMissing.collect { pkgMissing = it } }
         }
+
         override fun onServiceDisconnected(n: ComponentName?) {
             serviceBound = false
         }
@@ -157,31 +239,18 @@ class SetupViewModel(application: Application) : AndroidViewModel(application) {
     var pkgMissing by mutableStateOf(false)
         private set
 
-    /**
-     * File-manager access ("All files access"), like real Termux setup
-     * asks for. Without it the guest cannot see /sdcard and the agent
-     * cannot work on the user's files. It does NOT gate the installs —
-     * `pkg` works without it — so this is a step, not a blocker.
-     */
-    var storageGranted by mutableStateOf(false)
+    var installing by mutableStateOf(false)
         private set
-
-    private var installing by mutableStateOf(false)
 
     init {
         Runtimes.all.forEach {
             states[it.id] = InstallState.NOT_INSTALLED
-            selectedRuntimes[it.id] = true  // default: সব সিলেক্ট করা
+            selectedRuntimes[it.id] = true
         }
-        refreshStorageState()
-        refreshBatteryOpt()
+        refreshAllPermissions()
         viewModelScope.launch {
             TermuxBootstrap.ensurePreinstalled(getApplication())
         }
-    }
-
-    fun refreshStorageState() {
-        storageGranted = hasStorageAccess(getApplication())
     }
 
     /** একটা runtime-এর checkbox toggle করো (DONE হলে toggle হবে না) */
@@ -212,32 +281,75 @@ class SetupViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openBatterySettings(context: Context): Intent {
+        return Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:${context.packageName}")
+        )
+    }
+
+    fun openAppDetailsSettings(context: Context): Intent {
+        return Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}")
+        )
+    }
+
     companion object {
+        private fun isPermGranted(context: Context, permission: String): Boolean {
+            return try {
+                ContextCompat.checkSelfPermission(context, permission) ==
+                    PackageManager.PERMISSION_GRANTED
+            } catch (_: Exception) {
+                false
+            }
+        }
+
         fun hasStorageAccess(context: Context): Boolean {
-            // Guarded: isExternalStorageManager() throws on some
-            // environments (e.g. Robolectric, where the underlying
-            // storage state is absent) — treat that as "not granted".
             return try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     Environment.isExternalStorageManager()
                 } else {
-                    ContextCompat.checkSelfPermission(
-                        context, Manifest.permission.READ_EXTERNAL_STORAGE
-                    ) == PackageManager.PERMISSION_GRANTED
+                    isPermGranted(context, Manifest.permission.READ_EXTERNAL_STORAGE)
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun hasMediaAccess(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                isPermGranted(context, Manifest.permission.READ_MEDIA_IMAGES) &&
+                    isPermGranted(context, Manifest.permission.READ_MEDIA_VIDEO) &&
+                    isPermGranted(context, Manifest.permission.READ_MEDIA_AUDIO)
+            } else {
+                isPermGranted(context, Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        }
+
+        fun hasMicAccess(context: Context): Boolean =
+            isPermGranted(context, Manifest.permission.RECORD_AUDIO)
+
+        fun hasNotificationAccess(context: Context): Boolean =
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                isPermGranted(context, Manifest.permission.POST_NOTIFICATIONS)
+
+        fun hasBatteryOptimizationExemption(context: Context): Boolean {
+            return try {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+            } catch (_: Exception) {
                 false
             }
         }
     }
 
     /**
-     * Starts InstallService (foreground) with the selected runtime IDs and
-     * binds to it so the ViewModel mirrors its state. The service keeps
-     * running even if the user goes home — the notification shows progress.
+     * Starts InstallService (foreground) with the selected runtime IDs after
+     * all required permissions are granted.
      */
     fun installAll() {
-        if (installing) return
+        if (installing || !allPermissionsGranted) return
         val app = getApplication<Application>()
         val ids = Runtimes.all.filter { selectedRuntimes[it.id] != false }.map { it.id }
         startInstallService(app, ids)
@@ -245,9 +357,19 @@ class SetupViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Retry a single failed runtime (also via the service, so it's background-safe). */
     fun retry(item: RuntimeItem) {
-        if (installing) return
+        if (installing || !allPermissionsGranted) return
         val app = getApplication<Application>()
         startInstallService(app, listOf(item.id))
+    }
+
+    /** Complete setup after all permissions are granted when no extra runtime is selected. */
+    fun completeSetupWithoutRuntimes() {
+        if (installing || !allPermissionsGranted) return
+        viewModelScope.launch {
+            store.setSetupDone(true)
+            store.setRuntimeBypassed(true)
+            _allDone.value = true
+        }
     }
 
     private fun startInstallService(app: Application, ids: List<String>) {
@@ -263,9 +385,7 @@ class SetupViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Skip setup: the Chat agent works fully without local runtimes (it
-     * talks to the provider API over the internet). Only the Terminal's
-     * local commands need Python/PHP/Java/Kotlin on the phone.
+     * Explicit user skip: marks setup done so returning launches open Chat directly.
      */
     fun skipSetup() {
         if (installing) return
@@ -275,86 +395,209 @@ class SetupViewModel(application: Application) : AndroidViewModel(application) {
             _allDone.value = true
         }
     }
-
-    private suspend fun installOne(item: RuntimeItem) {
-        states[item.id] = InstallState.INSTALLING
-        progress[item.id] = 0f
-        when (
-            installer.install(
-                item,
-                // Callbacks arrive on a background thread; Compose state must
-                // only be mutated on the Main thread.
-                onOutput = { line -> viewModelScope.launch { log.add(line) } },
-                onProgress = { p -> viewModelScope.launch { progress[item.id] = p } }
-            )
-        ) {
-            InstallResult.OK -> {
-                states[item.id] = InstallState.DONE
-                progress[item.id] = 1f
-            }
-            InstallResult.NO_PKG_MANAGER -> {
-                pkgMissing = true
-                states[item.id] = InstallState.FAILED
-            }
-            InstallResult.FAILED -> states[item.id] = InstallState.FAILED
-        }
-    }
 }
 
-/** Step 2 — Setup page (PRD v0.3): install runtimes, progress + Retry/Resume. */
+private enum class GrantAllStep {
+    IDLE,
+    RUNTIME,
+    STORAGE_SETTINGS,
+    BATTERY_SETTINGS
+}
+
+/** Step 2 — Setup page: grant all required permissions + install runtimes, or explicitly skip. */
 @Composable
 fun SetupScreen(onSetupComplete: () -> Unit) {
     val vm: SetupViewModel = viewModel()
     val allDone by vm.allDone.collectAsState()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    // File-access flow (real Termux asks for this in setup): the settings
-    // screen on Android 11+, a runtime permission below that.
-    val settingsLauncher = rememberLauncherForActivityResult(
+    var activeGrantStep by remember { mutableStateOf(GrantAllStep.IDLE) }
+    var showAppSettingsHint by remember { mutableStateOf(false) }
+
+    // Keep permission states synced whenever the user returns from any system screen.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                vm.refreshAllPermissions()
+                if (vm.pendingRuntimePermissions(context).isEmpty()) {
+                    showAppSettingsHint = false
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    lateinit var launchStorageSettingsStep: () -> Unit
+    lateinit var launchBatterySettingsStep: () -> Unit
+
+    fun finishOrAdvanceAfter(completedStep: GrantAllStep) {
+        vm.refreshAllPermissions()
+        when (completedStep) {
+            GrantAllStep.RUNTIME -> {
+                if (vm.pendingRuntimePermissions(context).isNotEmpty()) {
+                    showAppSettingsHint = true
+                } else {
+                    showAppSettingsHint = false
+                }
+                when {
+                    !vm.storageGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                        activeGrantStep = GrantAllStep.STORAGE_SETTINGS
+                        launchStorageSettingsStep()
+                    }
+                    vm.batteryOptOn -> {
+                        activeGrantStep = GrantAllStep.BATTERY_SETTINGS
+                        launchBatterySettingsStep()
+                    }
+                    else -> activeGrantStep = GrantAllStep.IDLE
+                }
+            }
+            GrantAllStep.STORAGE_SETTINGS -> {
+                if (vm.batteryOptOn) {
+                    activeGrantStep = GrantAllStep.BATTERY_SETTINGS
+                    launchBatterySettingsStep()
+                } else {
+                    activeGrantStep = GrantAllStep.IDLE
+                }
+            }
+            GrantAllStep.BATTERY_SETTINGS, GrantAllStep.IDLE -> {
+                activeGrantStep = GrantAllStep.IDLE
+            }
+        }
+    }
+
+    val runtimePermissionsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val step = activeGrantStep
+        vm.refreshAllPermissions()
+        if (step == GrantAllStep.RUNTIME) {
+            finishOrAdvanceAfter(GrantAllStep.RUNTIME)
+        } else if (vm.pendingRuntimePermissions(context).isNotEmpty()) {
+            showAppSettingsHint = true
+        } else {
+            showAppSettingsHint = false
+        }
+    }
+
+    val storageSettingsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { vm.refreshStorageState() }
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { vm.refreshStorageState() }
-    // Battery optimisation: re-check when the user returns from system settings.
+    ) {
+        val step = activeGrantStep
+        vm.refreshAllPermissions()
+        if (step == GrantAllStep.STORAGE_SETTINGS) {
+            finishOrAdvanceAfter(GrantAllStep.STORAGE_SETTINGS)
+        }
+    }
+
     val batteryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { vm.refreshBatteryOpt() }
-
-    // Android 13+ notification runtime permission so the live InstallService
-    // notification is immediately visible in the status bar/shade.
-    var pendingInstallAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-    val notifPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
     ) {
-        pendingInstallAction?.invoke()
-        pendingInstallAction = null
+        val step = activeGrantStep
+        vm.refreshAllPermissions()
+        if (step == GrantAllStep.BATTERY_SETTINGS) {
+            finishOrAdvanceAfter(GrantAllStep.BATTERY_SETTINGS)
+        }
     }
 
-    fun hasNotificationPermission(): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-            ContextCompat.checkSelfPermission(
-                context, Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
+    val appInfoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        vm.refreshAllPermissions()
+        if (vm.pendingRuntimePermissions(context).isEmpty()) {
+            showAppSettingsHint = false
+        }
+    }
 
-    fun startWithNotifPermission(action: () -> Unit) {
-        if (hasNotificationPermission()) {
-            action()
+    launchStorageSettingsStep = {
+        runCatching {
+            storageSettingsLauncher.launch(vm.openStorageSettings(context))
+        }.onFailure {
+            runCatching {
+                storageSettingsLauncher.launch(vm.openAppDetailsSettings(context))
+            }.onFailure {
+                finishOrAdvanceAfter(GrantAllStep.STORAGE_SETTINGS)
+            }
+        }
+    }
+
+    launchBatterySettingsStep = {
+        runCatching {
+            batteryLauncher.launch(vm.openBatterySettings(context))
+        }.onFailure {
+            runCatching {
+                batteryLauncher.launch(vm.openAppDetailsSettings(context))
+            }.onFailure {
+                finishOrAdvanceAfter(GrantAllStep.BATTERY_SETTINGS)
+            }
+        }
+    }
+
+    fun startGrantAllPermissions() {
+        vm.refreshAllPermissions()
+        val missingRuntime = vm.pendingRuntimePermissions(context)
+        when {
+            missingRuntime.isNotEmpty() -> {
+                activeGrantStep = GrantAllStep.RUNTIME
+                runtimePermissionsLauncher.launch(missingRuntime.toTypedArray())
+            }
+            !vm.storageGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                activeGrantStep = GrantAllStep.STORAGE_SETTINGS
+                launchStorageSettingsStep()
+            }
+            vm.batteryOptOn -> {
+                activeGrantStep = GrantAllStep.BATTERY_SETTINGS
+                launchBatterySettingsStep()
+            }
+            else -> {
+                activeGrantStep = GrantAllStep.IDLE
+            }
+        }
+    }
+
+    fun requestStoragePermission() {
+        activeGrantStep = GrantAllStep.IDLE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            launchStorageSettingsStep()
         } else {
-            pendingInstallAction = action
-            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            runtimePermissionsLauncher.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE))
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (!hasNotificationPermission()) {
-            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    fun requestMediaPermission() {
+        activeGrantStep = GrantAllStep.IDLE
+        val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO
+            )
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
+        runtimePermissionsLauncher.launch(perms)
+    }
+
+    fun requestMicPermission() {
+        activeGrantStep = GrantAllStep.IDLE
+        runtimePermissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+    }
+
+    fun requestNotifPermission() {
+        activeGrantStep = GrantAllStep.IDLE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runtimePermissionsLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+        }
+    }
+
+    fun requestBatteryExemption() {
+        activeGrantStep = GrantAllStep.IDLE
+        launchBatterySettingsStep()
     }
 
     if (allDone) {
-        // Hand over to the Success screen once everything installed.
-        androidx.compose.runtime.LaunchedEffect(Unit) { onSetupComplete() }
+        LaunchedEffect(Unit) { onSetupComplete() }
     }
 
     Column(
@@ -365,169 +608,244 @@ fun SetupScreen(onSetupComplete: () -> Unit) {
             .navigationBarsPadding()
             .padding(20.dp)
     ) {
-        Text(
-            text = "সেটআপ",
-            style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold)
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(
-            text = "টার্মিনাল পরিবেশ আগে থেকেই প্রস্তুত রয়েছে — এখন প্রয়োজনীয় টুলগুলো (Python, PHP, Node, Java, Kotlin) সিলেক্ট করে ইনস্টল করুন।",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+        M3TonalBannerCard(
+            title = "Ayan Agent সেটআপ",
+            subtitle = "সম্পূর্ণ অভিজ্ঞতার জন্য পারমিশন দিন এবং প্রয়োজনীয় টুল (Python, PHP, Node, Java, Kotlin) ইনস্টল করুন।",
+            icon = Icons.Default.Security,
+            accent = MaterialTheme.colorScheme.primary
         )
 
-        // ── Battery optimisation prompt ───────────────────────────────────────
-        // Like real Termux, we ask the user to disable battery optimisation so
-        // Android does not kill the install when they switch apps or the screen
-        // turns off. The card disappears once optimisation is off.
-        if (vm.batteryOptOn) {
-            Spacer(modifier = Modifier.height(12.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.errorContainer)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            painter = painterResource(id = R.drawable.ic_svg_warning),
-                            contentDescription = "Warning",
-                            tint = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "ব্যাটারি অপ্টিমাইজেশন চালু আছে",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                    }
-                    Text(
-                        text = "ইনস্টলের মাঝে অ্যাপ minimize করলে Android বন্ধ করে দিতে পারে। বন্ধ করে দিন।",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer
-                    )
-                }
-                Spacer(modifier = Modifier.padding(start = 8.dp))
-                OutlinedButton(onClick = {
-                    runCatching {
-                        batteryLauncher.launch(
-                            Intent(
-                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:${context.packageName}")
-                            )
-                        )
-                    }.onFailure {
-                        runCatching {
-                            batteryLauncher.launch(
-                                Intent(
-                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                    Uri.parse("package:${context.packageName}")
-                                )
-                            )
-                        }
-                    }
-                }) {
-                    Text("বন্ধ করুন")
-                }
-            }
-        }
-        // ─────────────────────────────────────────────────────────────────────
-
-        // Select All / Deselect All
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-            horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "${Runtimes.all.count { vm.selectedRuntimes[it.id] != false }}/${Runtimes.all.size} সিলেক্ট",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f)
-            )
-            TextButton(onClick = { vm.selectAll() }) { Text("সব নিন") }
-            TextButton(onClick = { vm.deselectAll() }) { Text("সব বাদ") }
-        }
-        if (vm.pkgMissing) {
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = "প্যাকেজ ম্যানেজার প্রস্তুত হচ্ছে না — পাশে retry চাপুন অথবা নিচে \"এড়িয়ে যান\" চাপলে পরে Settings থেকে ইনস্টল করা যাবে।",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.error
-            )
-        }
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         LazyColumn(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // File-manager access, like real Termux setup asks for.
-            item {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+            // ── All Permissions Overview Card ─────────────────────────────────
+            item(key = "permissions_header") {
+                val allOk = vm.allPermissionsGranted
+                val progressFraction =
+                    (vm.grantedPermissionsCount.toFloat() / vm.totalPermissionsCount.toFloat())
+                        .coerceIn(0f, 1f)
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (allOk) {
+                        SuccessGreen.copy(alpha = 0.12f)
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (allOk) SuccessGreen.copy(alpha = 0.5f)
+                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                        .border(
-                            1.dp,
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                            RoundedCornerShape(16.dp)
-                        )
-                        .padding(14.dp)
+                        .testTag("setup_permissions_summary_card")
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(text = "ফাইল অ্যাক্সেস", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            text = if (vm.storageGranted) {
-                                "দেওয়া হয়েছে — Termux /sdcard ব্যবহার করতে পারবে"
-                            } else {
-                                "দেওয়া হয়নি — Termux-এর মতো ফাইল ম্যানেজার অ্যাক্সেস দিন"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (allOk) Icons.Default.CheckCircle else Icons.Default.Security,
+                                contentDescription = "Permissions status",
+                                tint = if (allOk) SuccessGreen else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (allOk) {
+                                        "সবগুলো পারমিশন দেওয়া হয়েছে (${vm.grantedPermissionsCount}/${vm.totalPermissionsCount})"
+                                    } else {
+                                        "সকল পারমিশন (${vm.grantedPermissionsCount}/${vm.totalPermissionsCount})"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = if (allOk) SuccessGreen else MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (allOk) {
+                                        "এখন টুল ইনস্টল করে বা Continue দিয়ে চ্যাটে যেতে পারবেন।"
+                                    } else {
+                                        "সেটআপ সম্পূর্ণ করতে নিচের সবগুলো পারমিশন অনুমোদন করুন।"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        LinearProgressIndicator(
+                            progress = { progressFraction },
+                            strokeCap = StrokeCap.Round,
+                            color = if (allOk) SuccessGreen else MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(999.dp))
                         )
-                    }
-                    if (vm.storageGranted) {
-                        Icon(
-                            Icons.Default.CheckCircle,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    } else {
-                        OutlinedButton(
-                            shape = RoundedCornerShape(10.dp),
-                            onClick = {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                    runCatching {
-                                        settingsLauncher.launch(vm.openStorageSettings(context))
-                                    }.onFailure {
-                                        runCatching {
-                                            settingsLauncher.launch(
-                                                Intent(
-                                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                                    Uri.parse("package:${context.packageName}")
-                                                )
-                                            )
-                                        }
+
+                        AnimatedVisibility(visible = !allOk) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Button(
+                                    onClick = { startGrantAllPermissions() },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("grant_all_permissions_header_button")
+                                ) {
+                                    Text("সব পারমিশন দিন")
+                                }
+                                if (showAppSettingsHint) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            runCatching {
+                                                appInfoLauncher.launch(vm.openAppDetailsSettings(context))
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("open_app_settings_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Settings,
+                                            contentDescription = "App Settings",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("সেটিংস")
                                     }
-                                } else {
-                                    permissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
                                 }
                             }
-                        ) {
-                            Text("অনুমতি দিন")
                         }
                     }
                 }
             }
+
+            // 1. Storage / All Files Access
+            item(key = "perm_storage") {
+                PermissionRowCard(
+                    icon = Icons.Default.Folder,
+                    title = "সকল ফাইল অ্যাক্সেস (Storage)",
+                    description = if (vm.storageGranted) {
+                        "দেওয়া হয়েছে — প্রোজেক্ট ও /sdcard ফাইল পড়া-লেখা যাবে"
+                    } else {
+                        "প্রোজেক্ট ফোল্ডার ও Termux-এ কাজ করার জন্য জরুরি"
+                    },
+                    granted = vm.storageGranted,
+                    testTagPrefix = "perm_storage",
+                    onGrant = { requestStoragePermission() }
+                )
+            }
+
+            // 2. Media (Photos, Videos, Audio)
+            item(key = "perm_media") {
+                PermissionRowCard(
+                    icon = Icons.Default.PermMedia,
+                    title = "মিডিয়া অ্যাক্সেস (ছবি, ভিডিও, অডিও)",
+                    description = if (vm.mediaGranted) {
+                        "দেওয়া হয়েছে — ফাইল ও ছবি চ্যাটে যুক্ত করা যাবে"
+                    } else {
+                        "ডকুমেন্ট, ছবি ও অডিও অ্যাটাচমেন্টের জন্য প্রয়োজন"
+                    },
+                    granted = vm.mediaGranted,
+                    testTagPrefix = "perm_media",
+                    onGrant = { requestMediaPermission() }
+                )
+            }
+
+            // 3. Microphone (Voice Input)
+            item(key = "perm_mic") {
+                PermissionRowCard(
+                    icon = Icons.Default.Mic,
+                    title = "মাইক্রোফোন (ভয়েস ইনপুট)",
+                    description = if (vm.micGranted) {
+                        "দেওয়া হয়েছে — বাংলা ও ইংরেজি ভয়েস টাইপিং সক্রিয়"
+                    } else {
+                        "কথা বলে প্রম্পট লেখার জন্য মাইক্রোফোন অনুমতি দিন"
+                    },
+                    granted = vm.micGranted,
+                    testTagPrefix = "perm_mic",
+                    onGrant = { requestMicPermission() }
+                )
+            }
+
+            // 4. Notifications
+            item(key = "perm_notif") {
+                PermissionRowCard(
+                    icon = Icons.Default.Notifications,
+                    title = "নোটিফিকেশন (Notifications)",
+                    description = if (vm.notifGranted) {
+                        "দেওয়া হয়েছে — ব্যাকগ্রাউন্ড এজেন্ট ও ইনস্টল অগ্রগতি দেখাবে"
+                    } else {
+                        "ব্যাকগ্রাউন্ড টাস্ক ও ইনস্টলেশন আপডেট পেতে প্রয়োজন"
+                    },
+                    granted = vm.notifGranted,
+                    testTagPrefix = "perm_notif",
+                    onGrant = { requestNotifPermission() }
+                )
+            }
+
+            // 5. Battery Optimization Exemption
+            item(key = "perm_battery") {
+                PermissionRowCard(
+                    icon = Icons.Default.BatteryChargingFull,
+                    title = "ব্যাটারি অপ্টিমাইজেশন বন্ধ",
+                    description = if (vm.batteryExemptGranted) {
+                        "দেওয়া হয়েছে — ব্যাকগ্রাউন্ডে এজেন্ট ও টার্মিনাল সচল থাকবে"
+                    } else {
+                        "মিনিমাইজ করলে Android যেন এজেন্ট বন্ধ না করে সেজন্য বন্ধ করুন"
+                    },
+                    granted = vm.batteryExemptGranted,
+                    grantLabel = "বন্ধ করুন",
+                    testTagPrefix = "perm_battery",
+                    onGrant = { requestBatteryExemption() }
+                )
+            }
+
+            // ── Runtimes Header ──────────────────────────────────────────────
+            item(key = "runtimes_header") {
+                Column(modifier = Modifier.padding(top = 6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "টার্মিনাল টুলস (${Runtimes.all.count { vm.selectedRuntimes[it.id] != false }}/${Runtimes.all.size} সিলেক্ট)",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = { vm.selectAll() },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) { Text("সব নিন") }
+                        TextButton(
+                            onClick = { vm.deselectAll() },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) { Text("সব বাদ") }
+                    }
+                    if (vm.pkgMissing) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "প্যাকেজ ম্যানেজার প্রস্তুত হচ্ছে না — পাশে retry চাপুন অথবা নিচে \"এড়িয়ে যান\" চাপলে পরে Settings থেকে ইনস্টল করা যাবে।",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+
             items(Runtimes.all, key = { it.id }) { item ->
                 RuntimeRow(
                     item = item,
@@ -536,44 +854,165 @@ fun SetupScreen(onSetupComplete: () -> Unit) {
                     selected = vm.selectedRuntimes[item.id] ?: true,
                     showCheckbox = true,
                     onToggle = { vm.toggleRuntime(item.id) },
-                    onRetry = { startWithNotifPermission { vm.retry(item) } }
+                    onRetry = {
+                        if (vm.allPermissionsGranted) {
+                            vm.retry(item)
+                        } else {
+                            startGrantAllPermissions()
+                        }
+                    }
                 )
             }
-            item {
+
+            item(key = "install_log") {
                 if (vm.log.isNotEmpty()) {
                     LogCard(lines = vm.log)
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
         val selectedCount = Runtimes.all.count { vm.selectedRuntimes[it.id] != false }
-        Button(
-            onClick = { startWithNotifPermission { vm.installAll() } },
-            enabled = selectedCount > 0,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().height(50.dp)
-        ) {
-            Text(
-                if (selectedCount > 0) "$selectedCount টি ইনস্টল করুন"
-                else "অন্তত একটি টুল সিলেক্ট করুন"
-            )
+
+        if (!vm.allPermissionsGranted) {
+            Button(
+                onClick = { startGrantAllPermissions() },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 50.dp)
+                    .testTag("setup_primary_grant_all_button")
+            ) {
+                Text("সব পারমিশন দিন (${vm.grantedPermissionsCount}/${vm.totalPermissionsCount})")
+            }
+        } else if (selectedCount > 0) {
+            Button(
+                onClick = { vm.installAll() },
+                enabled = !vm.installing,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 50.dp)
+                    .testTag("setup_install_tools_button")
+            ) {
+                Text(
+                    if (vm.installing) "ইনস্টল হচ্ছে…"
+                    else "$selectedCount টি টুল ইনস্টল করুন"
+                )
+            }
+        } else {
+            Button(
+                onClick = { vm.completeSetupWithoutRuntimes() },
+                enabled = !vm.installing,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 50.dp)
+                    .testTag("setup_finish_button")
+            ) {
+                Text("সেটআপ সম্পন্ন করুন")
+            }
         }
+
         Spacer(modifier = Modifier.height(8.dp))
         OutlinedButton(
             onClick = { vm.skipSetup() },
+            enabled = !vm.installing,
             shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().height(48.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("setup_skip_button")
         ) {
             Text("এড়িয়ে যান — পরে করবো")
         }
     }
 }
 
+@Composable
+private fun PermissionRowCard(
+    icon: ImageVector,
+    title: String,
+    description: String,
+    granted: Boolean,
+    grantLabel: String = "অনুমতি দিন",
+    testTagPrefix: String,
+    onGrant: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(
+                if (granted) SuccessGreen.copy(alpha = 0.08f)
+                else MaterialTheme.colorScheme.surfaceContainerLow
+            )
+            .border(
+                1.dp,
+                if (granted) SuccessGreen.copy(alpha = 0.45f)
+                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                RoundedCornerShape(16.dp)
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag("${testTagPrefix}_card")
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(
+                    if (granted) SuccessGreen.copy(alpha = 0.16f)
+                    else MaterialTheme.colorScheme.primaryContainer
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = title,
+                tint = if (granted) SuccessGreen else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (granted) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        if (granted) {
+            Icon(
+                imageVector = Icons.Default.CheckCircle,
+                contentDescription = "Granted",
+                tint = SuccessGreen,
+                modifier = Modifier
+                    .size(24.dp)
+                    .testTag("${testTagPrefix}_granted_icon")
+            )
+        } else {
+            OutlinedButton(
+                onClick = onGrant,
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("${testTagPrefix}_grant_button")
+            ) {
+                Text(grantLabel)
+            }
+        }
+    }
+}
+
 /**
- * Terminal-style log card: shows the FULL install log (not just the last
- * few lines) and a "copy all" button, so the whole log can be pasted
- * somewhere for diagnosis. Auto-scrolls to the newest line.
+ * Terminal-style log card: shows the FULL install log and a "copy all" button.
  */
 @Composable
 private fun LogCard(lines: List<String>) {
@@ -582,7 +1021,6 @@ private fun LogCard(lines: List<String>) {
     var copied by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    // Follow the newest line as installs stream in.
     LaunchedEffect(lines.size) {
         scrollState.scrollTo(scrollState.maxValue)
     }

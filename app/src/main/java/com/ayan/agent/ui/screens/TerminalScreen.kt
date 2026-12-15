@@ -79,6 +79,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -117,6 +118,7 @@ import com.ayan.agent.TermuxSessionService
 import com.ayan.agent.data.AyanTerminalBanner
 import com.ayan.agent.data.ParsedProgress
 import com.ayan.agent.data.ProotSession
+import com.ayan.agent.mtmanager.TerminalNavigationBridge
 import com.ayan.agent.ui.theme.JetBrainsMonoFontFamily
 import com.ayan.agent.ui.theme.TerminalGreen
 import com.termux.terminal.KeyHandler
@@ -326,7 +328,18 @@ fun TerminalScreen(modifier: Modifier = Modifier) {
 
     LaunchedEffect(Unit) {
         if (runtimeReady != true) {
-            val available = withContext(Dispatchers.IO) { ProotSession.isAvailable(context) }
+            val available = withContext(Dispatchers.IO) {
+                val appCtx = context.applicationContext
+                if (!com.ayan.agent.data.TermuxBootstrap.isInstalled(appCtx.filesDir) &&
+                    com.ayan.agent.data.TermuxBootstrap.hasBundledBootstrap(appCtx)
+                ) {
+                    com.ayan.agent.data.TermuxBootstrap.ensurePreinstalled(appCtx)
+                }
+                if (com.ayan.agent.data.TermuxBootstrap.isInstalled(appCtx.filesDir)) {
+                    ProotSession.prepareGuestFiles(appCtx)
+                }
+                ProotSession.isAvailable(appCtx)
+            }
             TerminalAvailabilityCache.cachedAvailable = available
             runtimeReady = available
         }
@@ -504,6 +517,17 @@ private fun RealTerminalScreen(modifier: Modifier = Modifier) {
         launch { svc.activeSessionId.collect { activeSessionId = it } }
         launch { svc.sessionAlive.collect { alive = it } }
         launch { svc.terminalProgress.collect { terminalProgress = it } }
+    }
+
+    val pendingCdPath by TerminalNavigationBridge.pendingCdPath.collectAsState()
+    LaunchedEffect(pendingCdPath, service, sessions.size) {
+        val targetPath = pendingCdPath ?: return@LaunchedEffect
+        val svc = service ?: return@LaunchedEffect
+        svc.createSessionIfNeeded()
+        val session = svc.activeSession() ?: return@LaunchedEffect
+        val escaped = targetPath.replace("'", "'\\''")
+        session.write("cd '$escaped'\n")
+        TerminalNavigationBridge.pendingCdPath.value = null
     }
 
     val viewClient = remember {
@@ -1167,6 +1191,17 @@ private fun FallbackTerminalScreen(modifier: Modifier = Modifier) {
     var input by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+
+    val pendingCdPath by TerminalNavigationBridge.pendingCdPath.collectAsState()
+    LaunchedEffect(pendingCdPath) {
+        val targetPath = pendingCdPath ?: return@LaunchedEffect
+        val dir = File(targetPath)
+        if (dir.isDirectory) {
+            vm.workDir = dir.absolutePath
+            vm.runCommand("pwd")
+        }
+        TerminalNavigationBridge.pendingCdPath.value = null
+    }
 
     LaunchedEffect(vm.lines.size) {
         if (vm.lines.isNotEmpty()) {

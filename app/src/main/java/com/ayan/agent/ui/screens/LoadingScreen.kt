@@ -28,7 +28,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,6 +46,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ayan.agent.R
+import com.ayan.agent.data.ProotSession
 import com.ayan.agent.data.SettingsStore
 import com.ayan.agent.data.TermuxBootstrap
 import com.ayan.agent.ui.theme.JetBrainsMonoFontFamily
@@ -59,6 +62,8 @@ import kotlinx.coroutines.withContext
 /**
  * Step 1 — Loading screen:
  * GPU-accelerated entrance spring + ambient radial glow + pulsing app logo.
+ * Silently prepares the APK-bundled Termux bootstrap offline, then routes
+ * new users to Setup (until completed or skipped) and returning users to Home.
  */
 @Composable
 fun LoadingScreen(onFinished: (setupDone: Boolean) -> Unit) {
@@ -76,6 +81,7 @@ fun LoadingScreen(onFinished: (setupDone: Boolean) -> Unit) {
     )
 
     val context = LocalContext.current
+    var statusText by remember { mutableStateOf("আপনার AI ডেভেলপার এজেন্ট") }
 
     LaunchedEffect(Unit) {
         launch {
@@ -90,16 +96,27 @@ fun LoadingScreen(onFinished: (setupDone: Boolean) -> Unit) {
                 )
             )
         }
+        val appCtx = context.applicationContext
+        val store = SettingsStore(appCtx)
         coroutineScope {
             val prepJob = launch {
                 withContext(Dispatchers.IO) {
-                    TermuxBootstrap.ensurePreinstalled(context.applicationContext)
+                    val alreadyReady = TermuxBootstrap.isInstalled(appCtx.filesDir)
+                    if (!alreadyReady && TermuxBootstrap.hasBundledBootstrap(appCtx)) {
+                        withContext(Dispatchers.Main) {
+                            statusText = "বিল্ট-ইন Termux পরিবেশ প্রস্তুত হচ্ছে…"
+                        }
+                    }
+                    val ok = TermuxBootstrap.ensurePreinstalled(appCtx)
+                    if (ok) {
+                        ProotSession.prepareGuestFiles(appCtx)
+                    }
                 }
             }
-            launch { delay(1200) }
+            launch { delay(900) }
             prepJob.join()
         }
-        val done = SettingsStore(context).setupDone.first()
+        val done = store.setupDone.first()
         onFinished(done)
     }
 
@@ -164,7 +181,7 @@ fun LoadingScreen(onFinished: (setupDone: Boolean) -> Unit) {
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "আপনার AI ডেভেলপার এজেন্ট",
+                text = statusText,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

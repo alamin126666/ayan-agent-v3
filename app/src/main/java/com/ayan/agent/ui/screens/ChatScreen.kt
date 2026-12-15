@@ -81,8 +81,10 @@ import com.ayan.agent.data.ChatSession
 import com.ayan.agent.data.ChatSessionStore
 import com.ayan.agent.data.FeedKind
 import com.ayan.agent.data.SettingsStore
+import androidx.compose.foundation.BorderStroke
 import com.ayan.agent.ui.components.CustomFilePickerDialog
 import com.ayan.agent.ui.components.CustomPickerMode
+import com.ayan.agent.ui.components.M3StatusPill
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -268,47 +270,69 @@ fun ChatScreen(
                 .padding(innerPadding)
                 .padding(horizontal = 16.dp)
         ) {
-            // Sleek Studio Header
-            Row(
+            // Expressive Material 3 Studio Header Card
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(
+                    1.dp,
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                ),
+                tonalElevation = 2.dp,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 12.dp, bottom = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(top = 10.dp, bottom = 14.dp)
             ) {
-                Image(
-                    painter = painterResource(id = R.drawable.app_icon),
-                    contentDescription = "Ayan Agent Logo",
+                Row(
                     modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(13.dp))
-                        .border(
-                            1.dp,
-                            MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
-                            RoundedCornerShape(13.dp)
+                        .fillMaxWidth()
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f),
+                                    MaterialTheme.colorScheme.surfaceContainerLow,
+                                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.16f)
+                                )
+                            )
                         )
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Ayan Agent",
-                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
-                    )
-                    Text(
-                        text = if (vm.sessions.isEmpty()) "AI Coding Assistant"
-                        else "${vm.sessions.size}টি সেশন",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Button(
-                    onClick = { openCreateDialog() },
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    modifier = Modifier.testTag("new_session_button")
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("New Chat", style = MaterialTheme.typography.labelLarge)
+                    Image(
+                        painter = painterResource(id = R.drawable.app_icon),
+                        contentDescription = "Ayan Agent Logo",
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .border(
+                                1.2.dp,
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.42f),
+                                RoundedCornerShape(14.dp)
+                            )
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Ayan Agent",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        M3StatusPill(
+                            label = if (vm.sessions.isEmpty()) "AI Coding Studio"
+                            else "${vm.sessions.size}টি সক্রিয় সেশন",
+                            icon = Icons.Default.AutoAwesome
+                        )
+                    }
+                    Button(
+                        onClick = { openCreateDialog() },
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.testTag("new_session_button")
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("New Chat", style = MaterialTheme.typography.labelLarge)
+                    }
                 }
             }
 
@@ -392,18 +416,20 @@ fun ChatScreen(
                 ) {
                     items(vm.sessions, key = { it.id }) { session ->
                         Card(
-                            shape = RoundedCornerShape(18.dp),
+                            shape = RoundedCornerShape(20.dp),
                             colors = CardDefaults.cardColors(
                                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow
                             ),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .animateItem()
                                 .border(
                                     width = 1.dp,
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-                                    shape = RoundedCornerShape(18.dp)
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.58f),
+                                    shape = RoundedCornerShape(20.dp)
                                 )
-                                .clip(RoundedCornerShape(18.dp))
+                                .clip(RoundedCornerShape(20.dp))
                                 .clickable { onOpenSession(session.id) }
                                 .testTag("session_card_${session.id}")
                         ) {

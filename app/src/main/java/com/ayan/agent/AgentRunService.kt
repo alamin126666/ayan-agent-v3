@@ -8,8 +8,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -36,6 +38,8 @@ class AgentRunService : Service() {
     private var lastUpdateMs = 0L
     private var lastKnownSessionId: String? = null
     private var isForegroundStarted = false
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -108,6 +112,50 @@ class AgentRunService : Service() {
                 isForegroundStarted = true
             }
         }
+        acquirePowerAndWifiLocks()
+    }
+
+    private fun acquirePowerAndWifiLocks() {
+        synchronized(lock) {
+            runCatching {
+                val wl = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AyanAgent:AgentRunWakeLock")
+                    ?.apply { setReferenceCounted(false) }
+                    ?.also { wakeLock = it }
+                if (wl != null && !wl.isHeld) {
+                    // Re-up up to 4 hours per run; released immediately on idle/destroy.
+                    wl.acquire(4 * 60 * 60 * 1000L)
+                }
+            }
+            runCatching {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                val wfl = wifiLock ?: wm?.createWifiLock(lockMode, "AyanAgent:AgentRunWifiLock")
+                    ?.apply { setReferenceCounted(false) }
+                    ?.also { wifiLock = it }
+                if (wfl != null && !wfl.isHeld) {
+                    wfl.acquire()
+                }
+            }
+        }
+    }
+
+    private fun releasePowerAndWifiLocks() {
+        synchronized(lock) {
+            runCatching {
+                if (wakeLock?.isHeld == true) wakeLock?.release()
+            }
+            wakeLock = null
+            runCatching {
+                if (wifiLock?.isHeld == true) wifiLock?.release()
+            }
+            wifiLock = null
+        }
     }
 
     private fun syncNotification(force: Boolean) {
@@ -116,6 +164,7 @@ class AgentRunService : Service() {
             finishIfIdle()
             return
         }
+        acquirePowerAndWifiLocks()
         val primary = activeStates.firstOrNull { it.sessionId == lastKnownSessionId } ?: activeStates.first()
         lastKnownSessionId = primary.sessionId
         val hasInteractivePrompt = primary.pendingApproval != null || primary.pendingQuestion != null
@@ -167,6 +216,7 @@ class AgentRunService : Service() {
             .build()
 
         runCatching { nm.notify(NOTIF_ID, doneNotif) }
+        releasePowerAndWifiLocks()
         stopForeground(STOP_FOREGROUND_DETACH)
         isForegroundStarted = false
         stopSelf()
@@ -299,6 +349,7 @@ class AgentRunService : Service() {
 
     override fun onDestroy() {
         AgentExecutionManager.setNotificationSyncCallback(null)
+        releasePowerAndWifiLocks()
         scope.cancel()
         super.onDestroy()
     }

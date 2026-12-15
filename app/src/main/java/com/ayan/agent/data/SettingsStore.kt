@@ -58,6 +58,70 @@ object PrefKeys {
     val GITHUB_REPOS_JSON = stringPreferencesKey("github_repos_json")
     val GITHUB_OAUTH_CLIENT_ID = stringPreferencesKey("github_oauth_client_id")
     val GITHUB_OAUTH_CLIENT_SECRET = stringPreferencesKey("github_oauth_client_secret")
+    val BA_UNLIMITED_UNLOCKED = booleanPreferencesKey("ba_unlimited_unlocked")
+    val AGENT_EFFORT = stringPreferencesKey("agent_effort")
+}
+
+enum class AgentEffort(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val subtitle: String,
+    val maxSteps: Int,
+    val reasoningEffortParam: String,
+    val anthropicThinkingBudget: Int,
+    val anthropicMaxTokens: Int,
+    val openAiMaxTokens: Int
+) {
+    LOW(
+        id = "low",
+        label = "Low",
+        shortLabel = "Low",
+        subtitle = "দ্রুত উত্তর ও কম টুল স্টেপ",
+        maxSteps = 20,
+        reasoningEffortParam = "low",
+        anthropicThinkingBudget = 0,
+        anthropicMaxTokens = 4096,
+        openAiMaxTokens = 4096
+    ),
+    MEDIUM(
+        id = "medium",
+        label = "Medium",
+        shortLabel = "Med",
+        subtitle = "গতি ও গভীরতার ভারসাম্য (ডিফল্ট)",
+        maxSteps = 35,
+        reasoningEffortParam = "medium",
+        anthropicThinkingBudget = 2048,
+        anthropicMaxTokens = 8192,
+        openAiMaxTokens = 8192
+    ),
+    HIGH(
+        id = "high",
+        label = "High",
+        shortLabel = "High",
+        subtitle = "গভীর বিশ্লেষণ ও জটিল কোডিং",
+        maxSteps = 50,
+        reasoningEffortParam = "high",
+        anthropicThinkingBudget = 6000,
+        anthropicMaxTokens = 16384,
+        openAiMaxTokens = 16384
+    ),
+    MAX(
+        id = "max",
+        label = "Max",
+        shortLabel = "Max",
+        subtitle = "সর্বোচ্চ থিংকিং ও ডিপ অটোমেশন",
+        maxSteps = 75,
+        reasoningEffortParam = "high",
+        anthropicThinkingBudget = 12000,
+        anthropicMaxTokens = 32768,
+        openAiMaxTokens = 24576
+    );
+
+    companion object {
+        fun fromId(raw: String?): AgentEffort =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: MEDIUM
+    }
 }
 
 /**
@@ -71,7 +135,10 @@ class SettingsStore(private val context: Context) {
         context.dataStore.data.map { it[PrefKeys.SETUP_DONE] ?: false }.distinctUntilChanged()
 
     val providerId: Flow<String> =
-        context.dataStore.data.map { it[PrefKeys.PROVIDER_ID] ?: "openrouter" }.distinctUntilChanged()
+        context.dataStore.data.map {
+            val raw = it[PrefKeys.PROVIDER_ID] ?: "openrouter"
+            if (raw == "in_agent_unlimited") "openrouter" else raw
+        }.distinctUntilChanged()
 
     val apiKeysJson: Flow<String> =
         context.dataStore.data.map { it[PrefKeys.API_KEYS_JSON] ?: "{}" }.distinctUntilChanged()
@@ -88,7 +155,13 @@ class SettingsStore(private val context: Context) {
             .distinctUntilChanged()
 
     val modelId: Flow<String> =
-        context.dataStore.data.map { it[PrefKeys.MODEL_ID] ?: "" }.distinctUntilChanged()
+        context.dataStore.data.map {
+            if (it[PrefKeys.PROVIDER_ID] == "in_agent_unlimited" && it[PrefKeys.MODEL_ID] == "default") {
+                ""
+            } else {
+                it[PrefKeys.MODEL_ID] ?: ""
+            }
+        }.distinctUntilChanged()
 
     val workFolderUri: Flow<String?> =
         context.dataStore.data.map { it[PrefKeys.WORK_FOLDER_URI] }.distinctUntilChanged()
@@ -197,6 +270,12 @@ class SettingsStore(private val context: Context) {
     val githubOauthClientSecret: Flow<String> =
         context.dataStore.data.map { it[PrefKeys.GITHUB_OAUTH_CLIENT_SECRET] ?: "" }.distinctUntilChanged()
 
+    val baUnlimitedUnlocked: Flow<Boolean> =
+        context.dataStore.data.map { it[PrefKeys.BA_UNLIMITED_UNLOCKED] ?: false }.distinctUntilChanged()
+
+    val agentEffort: Flow<AgentEffort> =
+        context.dataStore.data.map { AgentEffort.fromId(it[PrefKeys.AGENT_EFFORT]) }.distinctUntilChanged()
+
     suspend fun setSetupDone(done: Boolean) {
         context.dataStore.edit { it[PrefKeys.SETUP_DONE] = done }
     }
@@ -299,6 +378,10 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[PrefKeys.VOICE_LANGUAGE_MODE] = modeId }
     }
 
+    suspend fun setAgentEffort(effort: AgentEffort) {
+        context.dataStore.edit { it[PrefKeys.AGENT_EFFORT] = effort.id }
+    }
+
     suspend fun setGitHubConnected(account: GitHubAccount, token: String) {
         context.dataStore.edit { prefs ->
             prefs[PrefKeys.GITHUB_CONNECTED] = true
@@ -371,6 +454,23 @@ class SettingsStore(private val context: Context) {
                 prefs.remove(PrefKeys.GITHUB_OAUTH_CLIENT_SECRET)
             } else {
                 prefs[PrefKeys.GITHUB_OAUTH_CLIENT_SECRET] = clean
+            }
+        }
+    }
+
+    suspend fun unlockBaUnlimited(password: String): Boolean {
+        val ok = verifyBaUnlimitedPassword(password)
+        if (ok) {
+            context.dataStore.edit { it[PrefKeys.BA_UNLIMITED_UNLOCKED] = true }
+        }
+        return ok
+    }
+
+    suspend fun lockBaUnlimited() {
+        context.dataStore.edit { prefs ->
+            prefs[PrefKeys.BA_UNLIMITED_UNLOCKED] = false
+            if (prefs[PrefKeys.PROVIDER_ID] == "ba_unlimited") {
+                prefs[PrefKeys.PROVIDER_ID] = "openrouter"
             }
         }
     }
@@ -483,6 +583,20 @@ class SettingsStore(private val context: Context) {
                 return decoded.substringAfterLast(':').substringAfterLast('/').ifBlank { "Folder" }
             }
             return "Folder"
+        }
+
+        private const val BA_PASS_B64 = "QkEtMDc0NTQ0"
+
+        fun verifyBaUnlimitedPassword(input: String): Boolean {
+            val expected = String(
+                java.util.Base64.getDecoder().decode(BA_PASS_B64),
+                Charsets.UTF_8
+            )
+            val actual = input.trim()
+            return java.security.MessageDigest.isEqual(
+                actual.toByteArray(Charsets.UTF_8),
+                expected.toByteArray(Charsets.UTF_8)
+            )
         }
     }
 }

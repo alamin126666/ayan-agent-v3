@@ -19,13 +19,17 @@ data class AgentActivityStep(
     val id: String,
     val toolName: String,
     val title: String,
+    val purpose: String = "",
     val targetFile: String = "",
     val folderPath: String = "",
     val commandOrDetail: String = "",
     val output: String = "",
     val status: ActivityStepStatus = ActivityStepStatus.RUNNING,
     val timestamp: Long = System.currentTimeMillis()
-)
+) {
+    @Suppress("USELESS_CAST")
+    fun safePurpose(): String = (purpose as String?).orEmpty()
+}
 
 data class FeedAttachment(
     val name: String,
@@ -42,7 +46,25 @@ data class FeedItem(
     val timestamp: Long = System.currentTimeMillis(),
     val thinkingText: String? = null
 ) {
-    fun safeActivities(): List<AgentActivityStep> = activities.orEmpty()
+    @Suppress("USELESS_CAST")
+    fun safeActivities(): List<AgentActivityStep> = activities.orEmpty().map { s ->
+        if ((s.purpose as String?) == null ||
+            (s.targetFile as String?) == null ||
+            (s.folderPath as String?) == null ||
+            (s.commandOrDetail as String?) == null ||
+            (s.output as String?) == null
+        ) {
+            s.copy(
+                purpose = (s.purpose as String?).orEmpty(),
+                targetFile = (s.targetFile as String?).orEmpty(),
+                folderPath = (s.folderPath as String?).orEmpty(),
+                commandOrDetail = (s.commandOrDetail as String?).orEmpty(),
+                output = (s.output as String?).orEmpty()
+            )
+        } else {
+            s
+        }
+    }
     fun safeThinkingText(): String = thinkingText.orEmpty()
 }
 

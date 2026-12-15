@@ -467,6 +467,67 @@ object GitHubClient {
         parseIssueObject(obj) ?: throw GitHubApiException(500, "Created issue missing fields")
     }
 
+    suspend fun createRepository(
+        token: String,
+        name: String,
+        description: String = "",
+        isPrivate: Boolean = false,
+        autoInit: Boolean = true
+    ): GitHubRepo = withContext(Dispatchers.IO) {
+        val cleanName = name.trim()
+        if (cleanName.isBlank()) throw GitHubApiException(400, "Repository name cannot be empty.")
+        val payload = JsonObject().apply {
+            addProperty("name", cleanName)
+            if (description.isNotBlank()) addProperty("description", description.trim())
+            addProperty("private", isPrivate)
+            addProperty("auto_init", autoInit)
+        }
+        val raw = executeMutation("POST", "$API_BASE/user/repos", token, gson.toJson(payload))
+        val obj = gson.fromJson(raw, JsonObject::class.java)
+            ?: throw GitHubApiException(500, "Failed to parse created repository")
+        parseRepoObject(obj) ?: throw GitHubApiException(500, "Created repository missing fields")
+    }
+
+    suspend fun editRepoFile(
+        token: String,
+        owner: String,
+        repo: String,
+        path: String,
+        oldString: String,
+        newString: String,
+        commitMessage: String,
+        branch: String = "",
+        replaceAll: Boolean = false
+    ): String = withContext(Dispatchers.IO) {
+        val cleanPath = path.trim().trim('/')
+        val current = readFile(token, owner, repo, cleanPath, branch)
+        if (current.isBinary) {
+            throw GitHubApiException(400, "'$cleanPath' একটি বাইনারি ফাইল, টেক্সট এডিট সম্ভব নয়।")
+        }
+        val content = current.textContent
+        if (oldString.isEmpty() || !content.contains(oldString)) {
+            throw GitHubApiException(400, "exact `old_string` '$cleanPath' ফাইলে পাওয়া যায়নি।")
+        }
+        val updated = if (replaceAll) {
+            content.replace(oldString, newString)
+        } else {
+            val idx = content.indexOf(oldString)
+            content.substring(0, idx) + newString + content.substring(idx + oldString.length)
+        }
+        val encodedPath = encodeRepoPath(cleanPath)
+        val baseUrl = "$API_BASE/repos/$owner/$repo/contents/$encodedPath"
+        val payload = JsonObject().apply {
+            addProperty("message", commitMessage.ifBlank { "Edit $cleanPath via Ayan Agent" })
+            addProperty("content", Base64.encodeToString(updated.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+            addProperty("sha", current.sha)
+            if (branch.isNotBlank()) addProperty("branch", branch)
+        }
+        val rawResp = executeMutation("PUT", baseUrl, token, gson.toJson(payload))
+        val respObj = gson.fromJson(rawResp, JsonObject::class.java)
+        val commitSha = respObj?.getAsJsonObject("commit")?.str("sha")?.take(7).orEmpty()
+        "Edited '$cleanPath' on GitHub${if (branch.isNotBlank()) " (branch: $branch)" else ""}${if (commitSha.isNotBlank()) " • commit $commitSha" else ""}"
+    }
+
     suspend fun createPullRequest(
         token: String,
         owner: String,
@@ -486,6 +547,71 @@ object GitHubClient {
         val obj = gson.fromJson(raw, JsonObject::class.java)
             ?: throw GitHubApiException(500, "Failed to parse created pull request")
         parseIssueObject(obj, forcePr = true) ?: throw GitHubApiException(500, "Created PR missing fields")
+    }
+
+    suspend fun addIssueOrPrComment(
+        token: String,
+        owner: String,
+        repo: String,
+        number: Int,
+        commentBody: String
+    ): String = withContext(Dispatchers.IO) {
+        if (number <= 0 || commentBody.isBlank()) {
+            throw GitHubApiException(400, "Valid issue/PR number and non-empty comment body required.")
+        }
+        val payload = JsonObject().apply { addProperty("body", commentBody) }
+        val raw = executeMutation(
+            "POST",
+            "$API_BASE/repos/$owner/$repo/issues/$number/comments",
+            token,
+            gson.toJson(payload)
+        )
+        val url = gson.fromJson(raw, JsonObject::class.java)?.str("html_url").orEmpty()
+        "Added comment on #$number${if (url.isNotBlank()) "\nURL: $url" else ""}"
+    }
+
+    suspend fun updateIssueOrPrState(
+        token: String,
+        owner: String,
+        repo: String,
+        number: Int,
+        state: String
+    ): String = withContext(Dispatchers.IO) {
+        val cleanState = if (state.equals("closed", ignoreCase = true)) "closed" else "open"
+        val payload = JsonObject().apply { addProperty("state", cleanState) }
+        executeMutation(
+            "PATCH",
+            "$API_BASE/repos/$owner/$repo/issues/$number",
+            token,
+            gson.toJson(payload)
+        )
+        "Updated #$number state to '$cleanState'"
+    }
+
+    suspend fun mergePullRequest(
+        token: String,
+        owner: String,
+        repo: String,
+        pullNumber: Int,
+        commitTitle: String = "",
+        mergeMethod: String = "merge"
+    ): String = withContext(Dispatchers.IO) {
+        if (pullNumber <= 0) throw GitHubApiException(400, "Valid pull request number required.")
+        val cleanMethod = mergeMethod.lowercase().takeIf { it in listOf("merge", "squash", "rebase") } ?: "merge"
+        val payload = JsonObject().apply {
+            if (commitTitle.isNotBlank()) addProperty("commit_title", commitTitle.trim())
+            addProperty("merge_method", cleanMethod)
+        }
+        val raw = executeMutation(
+            "PUT",
+            "$API_BASE/repos/$owner/$repo/pulls/$pullNumber/merge",
+            token,
+            gson.toJson(payload)
+        )
+        val obj = gson.fromJson(raw, JsonObject::class.java)
+        val sha = obj?.str("sha")?.take(7).orEmpty()
+        val msg = obj?.str("message").orEmpty().ifBlank { "Pull Request #$pullNumber merged" }
+        "$msg${if (sha.isNotBlank()) " ($sha)" else ""}"
     }
 
     suspend fun searchCode(

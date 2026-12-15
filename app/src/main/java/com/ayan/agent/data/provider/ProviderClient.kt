@@ -1,11 +1,13 @@
 package com.ayan.agent.data.provider
 
+import com.ayan.agent.data.AgentEffort
 import com.ayan.agent.data.AgentToolCall
 import com.ayan.agent.data.AgentToolSpec
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import java.io.EOFException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
@@ -15,6 +17,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -294,7 +297,15 @@ val POPULAR_GEMINI_MODELS = listOf(
     ModelInfo("gemini-2.0-flash", "Gemini 2.0 Flash", isFree = true, pricingLabel = "Free Tier")
 )
 
+val POPULAR_BA_UNLIMITED_MODELS = listOf(
+    ModelInfo("ba-deepseek-chat", "DeepSeek V3 (BA Unlimited)", isFree = true, pricingLabel = "Unlimited"),
+    ModelInfo("ba-deepseek-reasoner", "DeepSeek R1 Reasoning (BA Unlimited)", isFree = true, pricingLabel = "Reasoning"),
+    ModelInfo("ba-deepseek-search", "DeepSeek V3 + Web Search (BA Unlimited)", isFree = true, pricingLabel = "Web Search"),
+    ModelInfo("ba-deepseek-r1-search", "DeepSeek R1 + Web Search (BA Unlimited)", isFree = true, pricingLabel = "R1 + Search")
+)
+
 fun popularModelsForProvider(providerId: String): List<ModelInfo> = when (providerId) {
+    "ba_unlimited" -> POPULAR_BA_UNLIMITED_MODELS
     "huggingface" -> POPULAR_HUGGINGFACE_MODELS
     "groq" -> POPULAR_GROQ_MODELS
     "cerebras" -> POPULAR_CEREBRAS_MODELS
@@ -309,7 +320,7 @@ fun popularModelsForProvider(providerId: String): List<ModelInfo> = when (provid
 }
 
 internal val FREE_TIER_PROVIDER_IDS = setOf(
-    "huggingface", "groq", "gemini", "cerebras", "sambanova", "nvidia", "github", "mistral", "pollinations"
+    "ba_unlimited", "huggingface", "groq", "gemini", "cerebras", "sambanova", "nvidia", "github", "mistral", "pollinations"
 )
 
 /** Built-in providers including Hugging Face and popular free-tier providers. */
@@ -427,6 +438,15 @@ object BuiltInProviders {
             requiresApiKey = false,
             freeTierNote = "Local / LAN / Ollama Cloud • Key ঐচ্ছিক",
             apiKeyUrl = "https://ollama.com/settings/keys"
+        ),
+        ProviderConfig(
+            id = "ba_unlimited",
+            name = "BA UNLIMITED",
+            baseUrl = "https://chat.deepseek.com/api/v0",
+            defaultModel = "ba-deepseek-chat",
+            requiresApiKey = false,
+            freeTierNote = "পাসওয়ার্ড প্রোটেক্টেড আনলিমিটেড DeepSeek V3 / R1 / Web Search",
+            apiKeyUrl = ""
         )
     )
 
@@ -475,9 +495,16 @@ private val gson = Gson()
 private val sharedHttpClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .connectionPool(ConnectionPool(5, 30, TimeUnit.SECONDS))
         .build()
+}
+
+fun evictIdleHttpConnections() {
+    runCatching { sharedHttpClient.connectionPool.evictAll() }
 }
 
 /** Fetches available models directly from the selected provider using the user's API key. */
@@ -488,6 +515,7 @@ object ModelFetcher {
             val cleanKey = apiKey.trim()
             val cleanBase = provider.baseUrl.trimEnd('/')
             when {
+                provider.id == "ba_unlimited" -> POPULAR_BA_UNLIMITED_MODELS
                 provider.id == "ollama" -> fetchOllamaModels(provider, cleanKey)
                 provider.id == "gemini" -> fetchGeminiModels(cleanKey)
                 provider.needsAnthropicApi -> fetchAnthropicModels(cleanBase, cleanKey)
@@ -517,7 +545,7 @@ object ModelFetcher {
                         ?: obj.get("model")?.takeIf { !it.isJsonNull }?.asString
                         ?: continue
                     val sizeBytes = obj.get("size")?.takeIf { !it.isJsonNull }?.asLong
-                    val paramSize = obj.getAsJsonObject("details")
+                    val paramSize = obj.get("details")?.takeIf { it.isJsonObject }?.asJsonObject
                         ?.get("parameter_size")
                         ?.takeIf { !it.isJsonNull }
                         ?.asString
@@ -703,7 +731,7 @@ object ModelFetcher {
     }
 }
 
-private fun formatMessageTextWithFiles(msg: ChatMessage): String {
+internal fun formatMessageTextWithFiles(msg: ChatMessage): String {
     val fileParts = msg.attachments.filter { !it.isImage }
     val failedImages = msg.attachments.filter { it.isImage && it.base64Data.isNullOrBlank() }
     if (fileParts.isEmpty() && failedImages.isEmpty()) return msg.content
@@ -810,7 +838,9 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
         model: String,
         messages: List<ChatMessage>,
         stream: Boolean,
-        tools: List<AgentToolSpec> = emptyList()
+        tools: List<AgentToolSpec> = emptyList(),
+        effort: AgentEffort = AgentEffort.MEDIUM,
+        includeEffortHints: Boolean = true
     ): Request {
         val cleanBase = baseUrl.trimEnd('/')
         val lowModel = model.lowercase().substringAfterLast('/')
@@ -825,6 +855,19 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
             add("messages", buildMessagesArray(messages))
             if (!isReasoningModel) {
                 addProperty("temperature", 0.30)
+            }
+            if (includeEffortHints) {
+                if (lowModel.startsWith("o1") || lowModel.startsWith("o3") || lowModel.startsWith("o4") || lowModel.startsWith("gpt-5")) {
+                    addProperty("max_completion_tokens", effort.openAiMaxTokens)
+                    addProperty("reasoning_effort", effort.reasoningEffortParam)
+                } else {
+                    addProperty("max_tokens", effort.openAiMaxTokens)
+                    if (cleanBase.contains("openrouter", ignoreCase = true) && (isReasoningModel || effort != AgentEffort.MEDIUM)) {
+                        add("reasoning", JsonObject().apply {
+                            addProperty("effort", effort.reasoningEffortParam)
+                        })
+                    }
+                }
             }
             if (stream) addProperty("stream", true)
             if (tools.isNotEmpty()) {
@@ -855,10 +898,10 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
                 val text = response.body?.string().orEmpty()
                 if (!response.isSuccessful) throw ApiLimitException(response.code, text)
                 val obj = gson.fromJson(text, JsonObject::class.java)
-                obj.getAsJsonArray("choices")
-                    .get(0).asJsonObject
-                    .getAsJsonObject("message")
-                    .get("content").asString
+                val msg = obj?.get("choices")?.takeIf { it.isJsonArray }?.asJsonArray
+                    ?.takeIf { it.size() > 0 }?.get(0)?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("message")?.takeIf { it.isJsonObject }?.asJsonObject
+                msg?.get("content")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
             }
         }
 
@@ -875,21 +918,30 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
         messages: List<ChatMessage>,
         tools: List<AgentToolSpec>,
         onDelta: (String) -> Unit,
-        onThinkingDelta: ((String) -> Unit)? = null
+        onThinkingDelta: ((String) -> Unit)? = null,
+        effort: AgentEffort = AgentEffort.MEDIUM
     ): ChatTurnResult = withContext(Dispatchers.IO) {
         try {
-            executeOpenAiTurn(apiKey, model, messages, tools, onDelta, onThinkingDelta)
+            executeOpenAiTurn(apiKey, model, messages, tools, onDelta, onThinkingDelta, effort, includeEffortHints = true)
         } catch (e: ApiLimitException) {
-            val toolUnsupported = tools.isNotEmpty() && e.code in listOf(400, 404, 422)
-            if (toolUnsupported) {
-                val stripped = messages.map { msg ->
-                    when {
-                        msg.role == "tool" -> ChatMessage("user", "<tool_result>\n${msg.content}\n</tool_result>")
-                        msg.toolCalls.isNotEmpty() -> msg.copy(toolCalls = emptyList())
-                        else -> msg
+            if (e.code in listOf(400, 404, 422)) {
+                try {
+                    executeOpenAiTurn(apiKey, model, messages, tools, onDelta, onThinkingDelta, effort, includeEffortHints = false)
+                } catch (e2: ApiLimitException) {
+                    val toolUnsupported = tools.isNotEmpty() && e2.code in listOf(400, 404, 422)
+                    if (toolUnsupported) {
+                        val stripped = messages.map { msg ->
+                            when {
+                                msg.role == "tool" -> ChatMessage("user", "<tool_result>\n${msg.content}\n</tool_result>")
+                                msg.toolCalls.isNotEmpty() -> msg.copy(toolCalls = emptyList())
+                                else -> msg
+                            }
+                        }
+                        executeOpenAiTurn(apiKey, model, stripped, emptyList(), onDelta, onThinkingDelta, effort, includeEffortHints = false)
+                    } else {
+                        throw e2
                     }
                 }
-                executeOpenAiTurn(apiKey, model, stripped, emptyList(), onDelta, onThinkingDelta)
             } else {
                 throw e
             }
@@ -902,9 +954,11 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
         messages: List<ChatMessage>,
         tools: List<AgentToolSpec>,
         onDelta: (String) -> Unit,
-        onThinkingDelta: ((String) -> Unit)? = null
+        onThinkingDelta: ((String) -> Unit)? = null,
+        effort: AgentEffort = AgentEffort.MEDIUM,
+        includeEffortHints: Boolean = true
     ): ChatTurnResult {
-        val request = buildRequest(apiKey, model, messages, stream = true, tools = tools)
+        val request = buildRequest(apiKey, model, messages, stream = true, tools = tools, effort = effort, includeEffortHints = includeEffortHints)
         val call = sharedHttpClient.newCall(request)
         val completionHandle = coroutineContext[Job]?.invokeOnCompletion {
             call.cancel()
@@ -916,7 +970,7 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
                 if (!response.isSuccessful) {
                     throw ApiLimitException(response.code, body?.string().orEmpty())
                 }
-                if (body == null) return@use ChatTurnResult("")
+                if (body == null) throw EOFException("Empty response body from provider")
                 val contentType = response.header("Content-Type").orEmpty()
                 if (!contentType.contains("event-stream", ignoreCase = true)) {
                     val text = body.string()
@@ -926,14 +980,20 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
                         val code = runCatching { errObj?.get("code")?.asInt }.getOrNull() ?: 502
                         throw ApiLimitException(code, text)
                     }
-                    val msgObj = obj.getAsJsonArray("choices")?.get(0)?.asJsonObject?.getAsJsonObject("message")
-                    val full = msgObj?.get("content")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                    val choicesArr = obj?.get("choices")?.takeIf { it.isJsonArray }?.asJsonArray
+                    val choice0 = choicesArr?.takeIf { it.size() > 0 }?.get(0)?.takeIf { it.isJsonObject }?.asJsonObject
+                    val msgObj = choice0?.get("message")?.takeIf { it.isJsonObject }?.asJsonObject
+                    val full = msgObj?.get("content")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
                     val reasoning = (msgObj?.get("reasoning_content") ?: msgObj?.get("reasoning"))
-                        ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                        ?.takeIf { it.isJsonPrimitive }
                         ?.asString.orEmpty()
                     if (reasoning.isNotEmpty()) onThinkingDelta?.invoke(reasoning)
                     if (full.isNotEmpty()) onDelta(full)
-                    val parsedTools = parseToolCallsArray(msgObj?.getAsJsonArray("tool_calls"))
+                    val tcArr = msgObj?.get("tool_calls")?.takeIf { it.isJsonArray }?.asJsonArray
+                    val parsedTools = parseToolCallsArray(tcArr)
+                    if (full.isBlank() && reasoning.isBlank() && parsedTools.isEmpty()) {
+                        throw EOFException("Empty response from provider")
+                    }
                     return@use ChatTurnResult(full, parsedTools, reasoning)
                 }
 
@@ -961,17 +1021,17 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
                         val errCode = runCatching { errObj?.get("code")?.asInt }.getOrNull() ?: 502
                         throw ApiLimitException(errCode, payload)
                     }
-                    val choices = chunkObj.getAsJsonArray("choices") ?: continue
+                    val choices = chunkObj.get("choices")?.takeIf { it.isJsonArray }?.asJsonArray ?: continue
                     if (choices.size() == 0) continue
-                    val choice0 = choices.get(0).asJsonObject
-                    val deltaObj = choice0.getAsJsonObject("delta")
-                    val msgObj = choice0.getAsJsonObject("message")
+                    val choice0 = choices.get(0)?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                    val deltaObj = choice0.get("delta")?.takeIf { it.isJsonObject }?.asJsonObject
+                    val msgObj = choice0.get("message")?.takeIf { it.isJsonObject }?.asJsonObject
 
                     val reasonDelta = (deltaObj?.get("reasoning_content")
                         ?: deltaObj?.get("reasoning")
                         ?: msgObj?.get("reasoning_content")
                         ?: msgObj?.get("reasoning"))
-                        ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                        ?.takeIf { it.isJsonPrimitive }
                         ?.asString
                     if (!reasonDelta.isNullOrEmpty() && thinkingAcc.length < 24_000) {
                         thinkingAcc.append(reasonDelta)
@@ -980,11 +1040,11 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
 
                     val deltaText = deltaObj
                         ?.get("content")
-                        ?.takeIf { !it.isJsonNull }
+                        ?.takeIf { it.isJsonPrimitive }
                         ?.asString
                         ?: msgObj
                             ?.get("content")
-                            ?.takeIf { !it.isJsonNull }
+                            ?.takeIf { it.isJsonPrimitive }
                             ?.asString
                     if (!deltaText.isNullOrEmpty()) {
                         acc.append(deltaText)
@@ -994,21 +1054,21 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
                         }
                         onDelta(deltaText)
                     }
-                    val tcArray = deltaObj?.getAsJsonArray("tool_calls")
-                        ?: msgObj?.getAsJsonArray("tool_calls")
+                    val tcArray = deltaObj?.get("tool_calls")?.takeIf { it.isJsonArray }?.asJsonArray
+                        ?: msgObj?.get("tool_calls")?.takeIf { it.isJsonArray }?.asJsonArray
                     if (tcArray != null) {
                         for (el in tcArray) {
                             if (!el.isJsonObject) continue
                             val tcObj = el.asJsonObject
                             val idx = runCatching { tcObj.get("index")?.asInt }.getOrNull() ?: 0
-                            val id = tcObj.get("id")?.takeIf { !it.isJsonNull }?.asString
+                            val id = tcObj.get("id")?.takeIf { it.isJsonPrimitive }?.asString
                             if (!id.isNullOrBlank()) toolIds[idx] = id
-                            val fn = tcObj.getAsJsonObject("function")
-                            val fnName = fn?.get("name")?.takeIf { !it.isJsonNull }?.asString
+                            val fn = tcObj.get("function")?.takeIf { it.isJsonObject }?.asJsonObject
+                            val fnName = fn?.get("name")?.takeIf { it.isJsonPrimitive }?.asString
                             if (!fnName.isNullOrEmpty()) {
                                 toolNames.getOrPut(idx) { StringBuilder() }.append(fnName)
                             }
-                            val fnArgs = fn?.get("arguments")?.takeIf { !it.isJsonNull }?.asString
+                            val fnArgs = fn?.get("arguments")?.takeIf { it.isJsonPrimitive }?.asString
                             if (!fnArgs.isNullOrEmpty()) {
                                 toolArgs.getOrPut(idx) { StringBuilder() }.append(fnArgs)
                             }
@@ -1025,10 +1085,15 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
                         argumentsJson = toolArgs[idx]?.toString().orEmpty().ifBlank { "{}" }
                     )
                 }
+                val finalText = guard.finalizeText(acc.toString())
+                val finalThinking = thinkingAcc.toString()
+                if (finalText.isBlank() && finalThinking.isBlank() && assembledTools.isEmpty()) {
+                    throw EOFException("Empty stream from provider")
+                }
                 ChatTurnResult(
-                    text = guard.finalizeText(acc.toString()),
+                    text = finalText,
                     toolCalls = assembledTools,
-                    thinkingText = thinkingAcc.toString()
+                    thinkingText = finalThinking
                 )
             }
         } catch (e: CancellationException) {
@@ -1046,7 +1111,7 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
             if (!el.isJsonObject) return@forEachIndexed
             val obj = el.asJsonObject
             val id = obj.get("id")?.takeIf { !it.isJsonNull }?.asString ?: "call_$idx"
-            val fn = obj.getAsJsonObject("function")
+            val fn = obj.get("function")?.takeIf { it.isJsonObject }?.asJsonObject
             val name = fn?.get("name")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
             val args = fn?.get("arguments")?.takeIf { !it.isJsonNull }?.asString ?: "{}"
             if (name.isNotBlank()) out.add(AgentToolCall(id, name, args))
@@ -1063,7 +1128,9 @@ class AnthropicClient {
         model: String,
         messages: List<ChatMessage>,
         stream: Boolean,
-        tools: List<AgentToolSpec> = emptyList()
+        tools: List<AgentToolSpec> = emptyList(),
+        effort: AgentEffort = AgentEffort.MEDIUM,
+        includeThinkingParam: Boolean = true
     ): Request {
         val systemText = messages.filter { it.role == "system" }.joinToString("\n\n") { it.content }
         val nonSystem = messages.filter { it.role != "system" }
@@ -1134,7 +1201,17 @@ class AnthropicClient {
         }
         val bodyJson = JsonObject().apply {
             addProperty("model", model)
-            addProperty("max_tokens", 4096)
+            addProperty("max_tokens", effort.anthropicMaxTokens)
+            val lowModel = model.lowercase()
+            val supportsThinking = lowModel.contains("3-7") || lowModel.contains("3.7") ||
+                lowModel.contains("sonnet-4") || lowModel.contains("opus-4") || lowModel.contains("haiku-4")
+            if (includeThinkingParam && supportsThinking && effort.anthropicThinkingBudget > 0) {
+                val safeBudget = effort.anthropicThinkingBudget.coerceAtMost((effort.anthropicMaxTokens - 1024).coerceAtLeast(1024))
+                add("thinking", JsonObject().apply {
+                    addProperty("type", "enabled")
+                    addProperty("budget_tokens", safeBudget)
+                })
+            }
             if (systemText.isNotBlank()) addProperty("system", systemText)
             add("messages", msgArray)
             if (stream) addProperty("stream", true)
@@ -1188,39 +1265,61 @@ class AnthropicClient {
         messages: List<ChatMessage>,
         tools: List<AgentToolSpec>,
         onDelta: (String) -> Unit,
-        onThinkingDelta: ((String) -> Unit)? = null
+        onThinkingDelta: ((String) -> Unit)? = null,
+        effort: AgentEffort = AgentEffort.MEDIUM
     ): ChatTurnResult = withContext(Dispatchers.IO) {
-        val request = buildRequest(apiKey, model, messages, stream = true, tools = tools)
+        try {
+            executeAnthropicTurn(apiKey, model, messages, tools, onDelta, onThinkingDelta, effort, includeThinkingParam = true)
+        } catch (e: ApiLimitException) {
+            if (e.code in listOf(400, 422)) {
+                executeAnthropicTurn(apiKey, model, messages, tools, onDelta, onThinkingDelta, effort, includeThinkingParam = false)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun executeAnthropicTurn(
+        apiKey: String,
+        model: String,
+        messages: List<ChatMessage>,
+        tools: List<AgentToolSpec>,
+        onDelta: (String) -> Unit,
+        onThinkingDelta: ((String) -> Unit)? = null,
+        effort: AgentEffort = AgentEffort.MEDIUM,
+        includeThinkingParam: Boolean = true
+    ): ChatTurnResult {
+        val request = buildRequest(apiKey, model, messages, stream = true, tools = tools, effort = effort, includeThinkingParam = includeThinkingParam)
         val call = sharedHttpClient.newCall(request)
         val completionHandle = coroutineContext[Job]?.invokeOnCompletion {
             call.cancel()
         }
-        try {
+        return try {
             call.execute().use { response ->
                 currentCoroutineContext().ensureActive()
                 val body = response.body
                 if (!response.isSuccessful) {
                     throw ApiLimitException(response.code, body?.string().orEmpty())
                 }
-                if (body == null) return@withContext ChatTurnResult("")
+                if (body == null) throw EOFException("Empty response body from Anthropic")
                 val contentType = response.header("Content-Type").orEmpty()
                 if (!contentType.contains("event-stream", ignoreCase = true)) {
                     val text = body.string()
                     val obj = gson.fromJson(text, JsonObject::class.java)
-                    val contentArr = obj.getAsJsonArray("content")
+                    val contentArr = obj?.get("content")?.takeIf { it.isJsonArray }?.asJsonArray
                     val sb = StringBuilder()
                     val thinkSb = StringBuilder()
                     val toolList = mutableListOf<AgentToolCall>()
                     contentArr?.forEachIndexed { idx, el ->
                         if (!el.isJsonObject) return@forEachIndexed
                         val block = el.asJsonObject
-                        when (block.get("type")?.asString) {
-                            "thinking" -> thinkSb.append(block.get("thinking")?.asString.orEmpty())
-                            "text" -> sb.append(block.get("text")?.asString.orEmpty())
+                        when (block.get("type")?.takeIf { it.isJsonPrimitive }?.asString) {
+                            "thinking" -> thinkSb.append(block.get("thinking")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty())
+                            "text" -> sb.append(block.get("text")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty())
                             "tool_use" -> {
-                                val id = block.get("id")?.asString ?: "tool_$idx"
-                                val name = block.get("name")?.asString.orEmpty()
-                                val input = block.get("input")?.toString() ?: "{}"
+                                val id = block.get("id")?.takeIf { it.isJsonPrimitive }?.asString ?: "tool_$idx"
+                                val name = block.get("name")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                                val input = block.get("input")?.takeIf { !it.isJsonNull }?.toString() ?: "{}"
                                 if (name.isNotBlank()) toolList.add(AgentToolCall(id, name, input))
                             }
                         }
@@ -1229,7 +1328,10 @@ class AnthropicClient {
                     if (fullThink.isNotEmpty()) onThinkingDelta?.invoke(fullThink)
                     val full = sb.toString()
                     if (full.isNotEmpty()) onDelta(full)
-                    return@withContext ChatTurnResult(full, toolList, fullThink)
+                    if (full.isBlank() && fullThink.isBlank() && toolList.isEmpty()) {
+                        throw EOFException("Empty response from Anthropic")
+                    }
+                    return@use ChatTurnResult(full, toolList, fullThink)
                 }
 
                 val acc = StringBuilder()
@@ -1248,20 +1350,20 @@ class AnthropicClient {
                     if (payload.isEmpty()) continue
                     val chunkObj = runCatching { gson.fromJson(payload, JsonObject::class.java) }.getOrNull()
                         ?: continue
-                    val type = chunkObj.get("type")?.takeIf { !it.isJsonNull }?.asString
+                    val type = chunkObj.get("type")?.takeIf { it.isJsonPrimitive }?.asString
                     if (type == "message_stop") break
                     if (type == "content_block_start") {
                         val idx = runCatching { chunkObj.get("index")?.asInt }.getOrNull() ?: 0
-                        val cb = chunkObj.getAsJsonObject("content_block")
-                        if (cb?.get("type")?.asString == "tool_use") {
-                            toolIds[idx] = cb.get("id")?.asString ?: "tool_$idx"
-                            toolNames[idx] = cb.get("name")?.asString.orEmpty()
+                        val cb = chunkObj.get("content_block")?.takeIf { it.isJsonObject }?.asJsonObject
+                        if (cb?.get("type")?.takeIf { it.isJsonPrimitive }?.asString == "tool_use") {
+                            toolIds[idx] = cb.get("id")?.takeIf { it.isJsonPrimitive }?.asString ?: "tool_$idx"
+                            toolNames[idx] = cb.get("name")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
                             toolArgs.getOrPut(idx) { StringBuilder() }
                         }
                     } else if (type == "content_block_delta") {
                         val idx = runCatching { chunkObj.get("index")?.asInt }.getOrNull() ?: 0
-                        val deltaObj = chunkObj.getAsJsonObject("delta")
-                        val dType = deltaObj?.get("type")?.asString
+                        val deltaObj = chunkObj.get("delta")?.takeIf { it.isJsonObject }?.asJsonObject
+                        val dType = deltaObj?.get("type")?.takeIf { it.isJsonPrimitive }?.asString
                         when (dType) {
                             "input_json_delta" -> {
                                 val partial = deltaObj.get("partial_json")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
@@ -1300,10 +1402,15 @@ class AnthropicClient {
                         argumentsJson = toolArgs[idx]?.toString().orEmpty().ifBlank { "{}" }
                     )
                 }
+                val finalText = guard.finalizeText(acc.toString())
+                val finalThinking = thinkingAcc.toString()
+                if (finalText.isBlank() && finalThinking.isBlank() && toolList.isEmpty()) {
+                    throw EOFException("Empty stream from Anthropic")
+                }
                 ChatTurnResult(
-                    text = guard.finalizeText(acc.toString()),
+                    text = finalText,
                     toolCalls = toolList,
-                    thinkingText = thinkingAcc.toString()
+                    thinkingText = finalThinking
                 )
             }
         } catch (e: CancellationException) {
@@ -1315,23 +1422,26 @@ class AnthropicClient {
     }
 }
 
-/** Thrown on HTTP errors; code 429 / 402 means "limit hit — rotate to next key". */
+/** Thrown on HTTP errors; code 429 / 402 / 401 / 403 means "limit/key error — rotate to next key". */
 class ApiLimitException(val code: Int, val body: String) :
     Exception("Provider error $code: $body")
 
 fun isLimitError(e: Exception): Boolean {
     val api = e as? ApiLimitException ?: return false
-    if (api.code in listOf(429, 402, 403)) return true
+    if (api.code in listOf(401, 402, 403, 429)) return true
     val lower = api.body.lowercase()
-    return "rate limit" in lower || "too many requests" in lower || "quota" in lower || "insufficient credits" in lower
+    return "unauthorized" in lower ||
+        "invalid_api_key" in lower ||
+        "invalid api key" in lower ||
+        "expired" in lower ||
+        "rate limit" in lower ||
+        "too many requests" in lower ||
+        "quota" in lower ||
+        "insufficient credits" in lower
 }
 
-fun isTransientServerError(e: Exception): Boolean {
-    if (e is kotlinx.coroutines.CancellationException) return false
-    val api = e as? ApiLimitException
-    if (api != null) return api.code in listOf(500, 502, 503, 504, 520, 522, 524)
-    return e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException
-}
+fun isTransientServerError(e: Exception): Boolean =
+    NetworkResilience.isTransientNetworkException(e)
 
 /**
  * Formats raw provider error payloads into clear, human-readable Bengali/English advice
@@ -1341,11 +1451,15 @@ fun parseProviderErrorMessage(code: Int, rawBody: String): String {
     var rawMsg: String? = null
     var metaRaw: String? = null
     runCatching {
-        val root = gson.fromJson(rawBody, JsonObject::class.java)
-        val errObj = root.getAsJsonObject("error")
-        rawMsg = errObj?.get("message")?.takeIf { !it.isJsonNull }?.asString
-        val meta = errObj?.getAsJsonObject("metadata")
-        metaRaw = meta?.get("raw")?.takeIf { !it.isJsonNull }?.asString
+        val parsed = JsonParser.parseString(rawBody)
+        val root = parsed?.takeIf { it.isJsonObject }?.asJsonObject
+        val errObj = root?.get("error")?.takeIf { it.isJsonObject }?.asJsonObject
+        val dataObj = root?.get("data")?.takeIf { it.isJsonObject }?.asJsonObject
+        rawMsg = errObj?.get("message")?.takeIf { it.isJsonPrimitive }?.asString
+            ?: dataObj?.get("biz_msg")?.takeIf { it.isJsonPrimitive }?.asString
+            ?: root?.get("msg")?.takeIf { it.isJsonPrimitive }?.asString
+        val meta = errObj?.get("metadata")?.takeIf { it.isJsonObject }?.asJsonObject
+        metaRaw = meta?.get("raw")?.takeIf { it.isJsonPrimitive }?.asString
     }
 
     val extracted = metaRaw ?: rawMsg ?: rawBody
@@ -1375,7 +1489,15 @@ fun parseProviderErrorMessage(code: Int, rawBody: String): String {
                 append("\n\nসমাধান: মডেলটি পরিবর্তন করুন বা সঠিক পারমিশনযুক্ত API Key ব্যবহার করুন।")
             }
         }
-        401 -> "Authentication Error (401):\nAPI Key সঠিক নয় বা মেয়াদোত্তীর্ণ। অনুগ্রহ করে Settings থেকে সঠিক API Key যোগ করুন।"
+        401 -> if (rawBody.contains("BA_UNLIMITED_EXPIRED")) {
+            "BA UNLIMITED টোকেন মেয়াদোত্তীর্ণ হয়েছে (INVALID_TOKEN):\n" +
+                "বিল্ট-ইন DeepSeek Web সেশনটি সার্ভার থেকে সাইন-আউট হয়েছে।\n\n" +
+                "সমাধান:\n" +
+                "১) Settings → AI Provider → BA UNLIMITED-এ গিয়ে \"DeepSeek Login ও Token Sync\" বাটনে ট্যাপ করে সাইন-ইন করুন — টোকেন অটো-সেভ হবে।\n" +
+                "২) অথবা আপনার নিজের DeepSeek Web userToken পেস্ট করে যুক্ত করুন।"
+        } else {
+            "Authentication Error (401):\nAPI Key সঠিক নয় বা মেয়াদোত্তীর্ণ। অনুগ্রহ করে Settings থেকে সঠিক API Key যোগ করুন।"
+        }
         402 -> "Insufficient Balance (402):\nএকাউন্টে প্রয়োজনীয় ক্রেডিট বা ব্যালেন্স নেই। ফ্রি মডেল নির্বাচন করুন অথবা একাউন্ট টপ-আপ করুন।"
         else -> "Provider Error ($code):\n$extracted"
     }

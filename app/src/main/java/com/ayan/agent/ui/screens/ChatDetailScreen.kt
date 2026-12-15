@@ -14,18 +14,24 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.view.HapticFeedbackConstants
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -44,12 +50,13 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -76,11 +83,18 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Autorenew
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -93,16 +107,23 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.PendingActions
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.TaskAlt
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -117,6 +138,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -125,6 +149,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -132,6 +158,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -153,6 +180,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
@@ -172,6 +200,7 @@ import com.ayan.agent.data.AgentIntent
 import com.ayan.agent.data.AgentMemory
 import com.ayan.agent.data.AgentPipelineSnapshot
 import com.ayan.agent.data.AgentStage
+import com.ayan.agent.data.ApiLimitWarningState
 import com.ayan.agent.data.ApprovalDecision
 import com.ayan.agent.data.ChatSession
 import com.ayan.agent.data.ChatSessionStore
@@ -185,11 +214,13 @@ import com.ayan.agent.data.FeedKind
 import com.ayan.agent.data.PendingToolApproval
 import com.ayan.agent.data.PendingUserQuestion
 import com.ayan.agent.data.QueuedAgentRun
+import com.ayan.agent.data.AgentEffort
 import com.ayan.agent.data.SettingsStore
 import com.ayan.agent.data.StreamingAnswerPreview
 import com.ayan.agent.data.TransientNotice
 import com.ayan.agent.data.WorkspaceAccessStatus
 import com.ayan.agent.data.WorkspaceTools
+import com.ayan.agent.data.browser.SessionBrowserManager
 import com.ayan.agent.data.github.GitHubClient
 import com.ayan.agent.data.github.GitHubConnector
 import com.ayan.agent.data.github.GitHubRepo
@@ -201,6 +232,8 @@ import com.ayan.agent.data.provider.ModelInfo
 import com.ayan.agent.data.provider.OllamaConnector
 import com.ayan.agent.data.provider.POPULAR_FREE_MODELS
 import com.ayan.agent.data.provider.ProviderConfig
+import com.ayan.agent.ui.components.AnimatedCommandIcon
+import com.ayan.agent.ui.components.CommandVisualStatus
 import com.ayan.agent.ui.components.CustomFilePickerDialog
 import com.ayan.agent.ui.components.CustomPickerMode
 import com.ayan.agent.ui.components.FormattedMessageContent
@@ -250,6 +283,8 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
     val githubSelectedRepoFlow: Flow<String> = settingsStore.githubSelectedRepo
     val githubSelectedBranchFlow: Flow<String> = settingsStore.githubSelectedBranch
     val githubReposFlow: Flow<List<GitHubRepo>> = settingsStore.githubRepos
+    val baUnlimitedUnlockedFlow: Flow<Boolean> = settingsStore.baUnlimitedUnlocked
+    val agentEffortFlow: Flow<AgentEffort> = settingsStore.agentEffort
 
     var currentSession by mutableStateOf<ChatSession?>(null)
         private set
@@ -288,6 +323,8 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
     var workspaceStatus by mutableStateOf<WorkspaceAccessStatus?>(null)
         private set
     var transientNotice by mutableStateOf<TransientNotice?>(null)
+        private set
+    var apiLimitWarning by mutableStateOf<ApiLimitWarningState?>(null)
         private set
     var todos by mutableStateOf<List<ClaudeTodoItem>>(emptyList())
         private set
@@ -402,6 +439,11 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
         AgentExecutionManager.clearTransientNotice(sid, noticeId)
     }
 
+    fun dismissApiLimitWarning() {
+        val sid = currentSession?.id ?: return
+        AgentExecutionManager.dismissApiLimitWarning(sid)
+    }
+
     fun stopAgent() {
         val sid = currentSession?.id ?: return
         AgentExecutionManager.stopTask(appContext, sid)
@@ -430,11 +472,12 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
 
     private suspend fun refreshClaudeContext() {
         val ctx = withContext(Dispatchers.IO) {
+            ClaudeCodeSkills.ensureCatalogLoaded(appContext)
             ClaudeCodeSkills.loadWorkspaceContext(appContext, folderPath, folderUri)
         }
         claudeMdSource = ctx.claudeMdSource
         hasClaudeMd = !ctx.claudeMd.isNullOrBlank()
-        availableSkills = ClaudeCodeSkills.allAvailableSkills(ctx.workspaceSkills)
+        availableSkills = ClaudeCodeSkills.allAvailableSkills(ctx.workspaceSkills, appContext)
     }
 
     fun loadSession(sessionId: String) {
@@ -474,6 +517,7 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
                 pendingQuestion = st.pendingQuestion
                 streamingPreview = st.streamingPreview
                 transientNotice = st.transientNotice
+                apiLimitWarning = st.apiLimitWarning
                 todos = st.todos
                 pipelineSnapshot = st.pipeline
                 if (st.activeSkills.isNotEmpty()) {
@@ -685,6 +729,16 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    suspend fun unlockBaUnlimited(password: String): Boolean {
+        return settingsStore.unlockBaUnlimited(password)
+    }
+
+    fun setAgentEffort(effort: AgentEffort) {
+        viewModelScope.launch {
+            settingsStore.setAgentEffort(effort)
+        }
+    }
+
     fun connectOllama() {
         OllamaConnector.startConnect(appContext)
     }
@@ -827,7 +881,7 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ChatDetailScreen(
     sessionId: String,
@@ -852,6 +906,8 @@ fun ChatDetailScreen(
     val githubSelectedRepo by vm.githubSelectedRepoFlow.collectAsState(initial = "")
     val githubSelectedBranch by vm.githubSelectedBranchFlow.collectAsState(initial = "main")
     val githubRepos by vm.githubReposFlow.collectAsState(initial = emptyList())
+    val baUnlimitedUnlocked by vm.baUnlimitedUnlockedFlow.collectAsState(initial = false)
+    val agentEffort by vm.agentEffortFlow.collectAsState(initial = AgentEffort.MEDIUM)
 
     val allProviders = remember(customProviders, ollamaBaseUrl) {
         BuiltInProviders.allProviders(customProviders, ollamaBaseUrl)
@@ -869,10 +925,26 @@ fun ChatDetailScreen(
     var showGitHubConnectDialog by remember { mutableStateOf(false) }
     var showGitHubRepoDialog by remember { mutableStateOf(false) }
     var showChatOptionsMenu by remember { mutableStateOf(false) }
+    var showTodosBottomSheet by remember { mutableStateOf(false) }
     var askedNotifPerm by remember { mutableStateOf(false) }
     var inspectedActivityTimestamp by remember { mutableStateOf<Long?>(null) }
     var inspectedStepId by remember { mutableStateOf<String?>(null) }
     var pendingLinkToOpen by remember { mutableStateOf<String?>(null) }
+    var selectedBottomTab by rememberSaveable { mutableIntStateOf(0) }
+    var scrolledInitialSessionId by remember(sessionId) { mutableStateOf<String?>(null) }
+    var autoScrollLockedOn by remember(sessionId) { mutableStateOf(true) }
+
+    val activeSessionId = vm.currentSession?.id ?: sessionId
+    val browserController = remember(activeSessionId) {
+        SessionBrowserManager.forSession(activeSessionId)
+    }
+    val browserState by browserController.state.collectAsState()
+
+    BackHandler(enabled = selectedBottomTab == 1) {
+        if (!browserController.goBack()) {
+            selectedBottomTab = 0
+        }
+    }
 
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
@@ -940,14 +1012,16 @@ fun ChatDetailScreen(
     LaunchedEffect(sessionId) {
         vm.loadSession(sessionId)
     }
-    val isNearBottom by remember {
+    val isAtBottomLevel by remember {
         derivedStateOf {
             val info = listState.layoutInfo
             val total = info.totalItemsCount
             if (total == 0) true
             else {
-                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-                lastVisible >= total - 2
+                val lastItem = info.visibleItemsInfo.lastOrNull()
+                if (lastItem == null) false
+                else lastItem.index == total - 1 &&
+                    (lastItem.offset + lastItem.size - info.viewportEndOffset) <= 120
             }
         }
     }
@@ -955,13 +1029,30 @@ fun ChatDetailScreen(
         derivedStateOf {
             val info = listState.layoutInfo
             val total = info.totalItemsCount
-            if (total == 0 || !listState.canScrollForward) false
-            else {
-                val lastItem = info.visibleItemsInfo.lastOrNull()
-                if (lastItem == null) true
-                else lastItem.index < total - 2 ||
-                    (lastItem.index == total - 1 && lastItem.offset + lastItem.size - info.viewportEndOffset > 140) ||
-                    lastItem.index == total - 2
+            total > 0 && !isAtBottomLevel
+        }
+    }
+    LaunchedEffect(isAtBottomLevel, listState.isScrollInProgress) {
+        if (!isAtBottomLevel) {
+            autoScrollLockedOn = false
+        } else if (!listState.isScrollInProgress) {
+            autoScrollLockedOn = true
+        }
+    }
+    LaunchedEffect(vm.currentSession?.id, vm.feed.size) {
+        val loadedId = vm.currentSession?.id ?: return@LaunchedEffect
+        val total = vm.feed.size + (if (vm.streamingPreview != null) 1 else 0)
+        if (loadedId == sessionId && total > 0 && scrolledInitialSessionId != loadedId) {
+            scrolledInitialSessionId = loadedId
+            autoScrollLockedOn = true
+            listState.scrollToItem(total - 1)
+        }
+    }
+    LaunchedEffect(selectedBottomTab) {
+        if (selectedBottomTab == 0 && autoScrollLockedOn) {
+            val total = vm.feed.size + (if (vm.streamingPreview != null) 1 else 0)
+            if (total > 0) {
+                listState.scrollToItem(total - 1)
             }
         }
     }
@@ -972,583 +1063,592 @@ fun ChatDetailScreen(
         vm.pendingQuestion?.id
     ) {
         val total = vm.feed.size + (if (vm.streamingPreview != null) 1 else 0)
-        if (total > 0 && isNearBottom) {
+        if (total <= 0) return@LaunchedEffect
+        val userJustSent = vm.feed.lastOrNull()?.kind == FeedKind.USER
+        if (userJustSent) {
+            autoScrollLockedOn = true
+            listState.scrollToItem(total - 1)
+        } else if (autoScrollLockedOn && isAtBottomLevel) {
             listState.scrollToItem(total - 1)
         }
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                ),
-                navigationIcon = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onBack, modifier = Modifier.testTag("chat_back_button")) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                        }
-                        Image(
-                            painter = painterResource(id = R.drawable.app_icon),
-                            contentDescription = "Ayan Agent",
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .border(
-                                    1.dp,
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
-                                    RoundedCornerShape(9.dp)
-                                )
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                    }
-                },
-                title = {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        val sessionTitle = vm.currentSession?.title
-                        if (!sessionTitle.isNullOrBlank()) {
-                            Text(
-                                text = sessionTitle,
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(max = 200.dp)
-                            )
-                        }
-                        val ws = vm.workspaceStatus
-                        val folderPillText = when {
-                            vm.folderName.isNullOrBlank() -> "Folder সিলেক্ট"
-                            ws?.isReadable == true -> "${vm.folderName} • ${ws.fileCount} files"
-                            ws?.needsStoragePermission == true -> "${vm.folderName} • অনুমতি প্রয়োজন"
-                            else -> vm.folderName!!
-                        }
-                        val githubPillText = when {
-                            !githubConnected -> "GitHub"
-                            githubSelectedRepo.isNotBlank() -> githubSelectedRepo.substringAfter('/')
-                            else -> "Repo সিলেক্ট"
-                        }
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = when {
-                                    ws?.needsStoragePermission == true -> MaterialTheme.colorScheme.errorContainer
-                                    !vm.folderName.isNullOrBlank() -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f)
-                                    else -> MaterialTheme.colorScheme.surfaceVariant
-                                },
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable { showFolderDialog = true }
-                                    .testTag("chat_folder_button")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = when {
-                                            ws?.needsStoragePermission == true -> Icons.Default.Warning
-                                            !vm.folderName.isNullOrBlank() -> Icons.Default.Folder
-                                            else -> Icons.Default.FolderOpen
-                                        },
-                                        contentDescription = "Select folder",
-                                        tint = when {
-                                            ws?.needsStoragePermission == true -> MaterialTheme.colorScheme.error
-                                            !vm.folderName.isNullOrBlank() -> MaterialTheme.colorScheme.primary
-                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = folderPillText,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = when {
-                                            ws?.needsStoragePermission == true -> MaterialTheme.colorScheme.onErrorContainer
-                                            !vm.folderName.isNullOrBlank() -> MaterialTheme.colorScheme.primary
-                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.widthIn(max = 155.dp)
-                                    )
-                                }
-                            }
+    val agentBrowserActive = browserState.isAgentControlling || (vm.busy && browserState.agentActions.isNotEmpty())
 
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = when {
-                                    githubConnected && githubSelectedRepo.isNotBlank() -> SuccessGreen.copy(alpha = 0.14f)
-                                    githubConnected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
-                                    else -> MaterialTheme.colorScheme.surfaceVariant
-                                },
-                                border = if (githubConnected && githubSelectedRepo.isNotBlank()) {
-                                    BorderStroke(1.dp, SuccessGreen.copy(alpha = 0.45f))
-                                } else null,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable {
-                                        vm.clearGitHubError()
-                                        if (githubConnected) {
-                                            showGitHubRepoDialog = true
-                                            if (githubRepos.isEmpty()) vm.refreshGitHubRepos()
-                                        } else {
-                                            showGitHubConnectDialog = true
-                                        }
-                                    }
-                                    .testTag("chat_github_button")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Code,
-                                        contentDescription = "GitHub connection and repository",
-                                        tint = when {
-                                            githubConnected && githubSelectedRepo.isNotBlank() -> SuccessGreen
-                                            githubConnected -> MaterialTheme.colorScheme.primary
-                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = githubPillText,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = when {
-                                            githubConnected && githubSelectedRepo.isNotBlank() -> SuccessGreen
-                                            githubConnected -> MaterialTheme.colorScheme.primary
-                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.widthIn(max = 120.dp)
-                                    )
+    Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        containerColor = MaterialTheme.colorScheme.background,
+        bottomBar = {
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                tonalElevation = 2.dp,
+                modifier = Modifier.testTag("session_bottom_navigation")
+            ) {
+                NavigationBarItem(
+                    selected = selectedBottomTab == 0,
+                    onClick = { selectedBottomTab = 0 },
+                    icon = {
+                        Icon(
+                            imageVector = if (selectedBottomTab == 0) Icons.Filled.ChatBubble else Icons.Outlined.ChatBubbleOutline,
+                            contentDescription = "Chat"
+                        )
+                    },
+                    label = { Text("Chat") },
+                    modifier = Modifier.testTag("session_tab_chat")
+                )
+                NavigationBarItem(
+                    selected = selectedBottomTab == 1,
+                    onClick = { selectedBottomTab = 1 },
+                    icon = {
+                        BadgedBox(
+                            badge = {
+                                if (agentBrowserActive) {
+                                    Badge()
                                 }
                             }
-                        }
-                    }
-                },
-                actions = {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (autoApprove) MaterialTheme.colorScheme.primaryContainer
-                        else MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable { vm.setAutoApprove(!autoApprove) }
-                            .testTag("chat_auto_approve_toggle")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(
-                                imageVector = if (autoApprove) Icons.Default.VerifiedUser else Icons.Default.Security,
-                                contentDescription = "Toggle Auto-Approve",
-                                tint = if (autoApprove) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = if (autoApprove) "Auto" else "Ask",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = if (autoApprove) MaterialTheme.colorScheme.onPrimaryContainer
-                                else MaterialTheme.colorScheme.onSurfaceVariant
+                                imageVector = if (selectedBottomTab == 1) Icons.Filled.Public else Icons.Outlined.Public,
+                                contentDescription = "Browser"
                             )
                         }
-                    }
-
-                    IconButton(
-                        onClick = {
-                            vm.syncWorkspaceToSettings()
-                            onOpenEditor()
-                        },
-                        modifier = Modifier.testTag("chat_open_editor_button")
-                    ) {
-                        Icon(Icons.Default.Code, contentDescription = "Open Code Editor")
-                    }
-
-                    Box {
-                        IconButton(
-                            onClick = { showChatOptionsMenu = true },
-                            modifier = Modifier.testTag("chat_options_menu_button")
-                        ) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "Chat Options")
-                        }
-                        DropdownMenu(
-                            expanded = showChatOptionsMenu,
-                            onDismissRequest = { showChatOptionsMenu = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = {
-                                    Column(modifier = Modifier.widthIn(max = 220.dp)) {
-                                        Text(
-                                            text = "অটো অ্যাপ্রুভ (Auto-Approve)",
-                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
-                                        )
-                                        Text(
-                                            text = if (autoApprove) "চালু: অনুমতি ছাড়াই কাজ করবে"
-                                            else "বন্ধ: প্রতিটি ফাইল এডিট/কমান্ডে অনুমতি চাইবে",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                },
-                                trailingIcon = {
-                                    Switch(
-                                        checked = autoApprove,
-                                        onCheckedChange = { vm.setAutoApprove(it) }
-                                    )
-                                },
-                                onClick = { vm.setAutoApprove(!autoApprove) }
-                            )
-                            HorizontalDivider()
-                            DropdownMenuItem(
-                                text = {
-                                    Column(modifier = Modifier.widthIn(max = 220.dp)) {
-                                        Text(
-                                            text = "GitHub ও রিপোজিটরি",
-                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
-                                        )
-                                        Text(
-                                            text = when {
-                                                !githubConnected -> "সংযুক্ত নয় — কানেক্ট করতে ট্যাপ করুন"
-                                                githubSelectedRepo.isNotBlank() -> "@$githubUsername • $githubSelectedRepo ($githubSelectedBranch)"
-                                                else -> "@$githubUsername • রিপোজিটরি সিলেক্ট করুন"
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (githubConnected) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.Code,
-                                        contentDescription = null,
-                                        tint = if (githubConnected) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                },
-                                onClick = {
-                                    showChatOptionsMenu = false
-                                    vm.clearGitHubError()
-                                    if (githubConnected) {
-                                        showGitHubRepoDialog = true
-                                        if (githubRepos.isEmpty()) vm.refreshGitHubRepos()
-                                    } else {
-                                        showGitHubConnectDialog = true
-                                    }
-                                }
-                            )
-                            val mem = vm.agentMemory
-                            if (mem != null && (mem.completedSteps.isNotEmpty() || mem.modifiedFiles.isNotEmpty())) {
-                                HorizontalDivider()
-                                DropdownMenuItem(
-                                    text = {
-                                        Column {
-                                            Text(
-                                                text = "মেমোরি রিসেট করুন",
-                                                style = MaterialTheme.typography.bodyMedium
-                                            )
-                                            Text(
-                                                text = "${mem.completedSteps.size} ধাপ • ${mem.modifiedFiles.size} ফাইল সংরক্ষিত",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    },
-                                    enabled = !vm.busy,
-                                    onClick = {
-                                        showChatOptionsMenu = false
-                                        vm.clearAgentMemory()
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-            )
+                    },
+                    label = { Text("Browser") },
+                    modifier = Modifier.testTag("session_tab_browser")
+                )
+            }
         }
     ) { padding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .consumeWindowInsets(padding)
                 .imePadding()
         ) {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-
-            ClaudeSkillsStatusBar(
-                totalSkills = vm.availableSkills.size,
-                activeSkills = vm.activeSkills,
-                hasClaudeMd = vm.hasClaudeMd,
-                claudeMdSource = vm.claudeMdSource,
-                skillsLoadedInMemory = vm.skillsLoadedInMemory,
-                onClick = { showSkillsDialog = true }
-            )
-
-            val pipelineSnap = vm.pipelineSnapshot
-            AnimatedVisibility(
-                visible = pipelineSnap != null && (pipelineSnap.intent == AgentIntent.CODING_TASK || vm.busy)
-            ) {
-                if (pipelineSnap != null) {
-                    AgentWorkflowPipelineBanner(
-                        snapshot = pipelineSnap,
-                        busy = vm.busy
-                    )
-                }
-            }
-
-            AnimatedVisibility(visible = vm.workspaceStatus?.needsStoragePermission == true) {
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .testTag("chat_storage_permission_banner")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Warning,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Text(
-                            text = "ফোল্ডারের ফাইল দেখতে Storage অ্যাক্সেস অনুমতি দিন (অথবা SAF ব্যবহার করুন)।",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedButton(
-                            onClick = { safFolderPicker.launch(null) },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Text("SAF", style = MaterialTheme.typography.labelSmall)
-                        }
-                        Button(
-                            onClick = {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                    allFilesPermLauncher.launch(
-                                        Intent(
-                                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                                            Uri.parse("package:${context.packageName}")
-                                        )
-                                    )
-                                } else {
-                                    legacyPermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
-                                }
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.testTag("chat_grant_storage_button")
-                        ) {
-                            Text("অনুমতি দিন", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) {
-                LazyColumn(
-                    state = listState,
+            // Keep Chrome WebView & DevTools bridge mounted once opened or used by Agent
+            val shouldMountBrowser = selectedBottomTab == 1 ||
+                browserState.isAgentControlling ||
+                browserState.agentActions.isNotEmpty() ||
+                browserController.hasAnyLiveWebView()
+            if (shouldMountBrowser) {
+                BrowserTabScreen(
+                    controller = browserController,
+                    isVisibleToUser = selectedBottomTab == 1,
+                    onBackToChat = { selectedBottomTab = 0 },
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(vertical = 12.dp)
-                ) {
-                    itemsIndexed(
-                        items = vm.feed,
-                        key = { idx, item -> "${idx}_${item.timestamp}" }
-                    ) { _, item ->
-                        FeedMessageRow(
-                            item = item,
-                            onSelectQuickModel = { id, name -> vm.selectModelWithFeedback(id, name) },
-                            onInspectActivity = { ts ->
-                                inspectedActivityTimestamp = ts
-                                inspectedStepId = null
-                            },
-                            onOpenLinkRequest = { url -> pendingLinkToOpen = url }
-                        )
-                    }
-                    val livePreview = vm.streamingPreview
-                    if (livePreview != null) {
-                        item(key = "streaming_live_bubble") {
-                            StreamingBubbleRow(preview = livePreview)
-                        }
-                    }
-                }
+                        .zIndex(if (selectedBottomTab == 1) 1f else 0f)
+                )
+            }
 
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = showScrollToBottom,
-                    enter = fadeIn(tween(180)) + slideInVertically { it / 2 },
-                    exit = fadeOut(tween(180)) + slideOutVertically { it / 2 },
+            if (selectedBottomTab == 0) {
+                Surface(
+                    color = MaterialTheme.colorScheme.background,
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 14.dp)
+                        .fillMaxSize()
+                        .zIndex(1f)
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        tonalElevation = 6.dp,
-                        shadowElevation = 6.dp,
-                        border = BorderStroke(
-                            1.dp,
-                            MaterialTheme.colorScheme.primary.copy(alpha = 0.38f)
-                        ),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable {
-                                coroutineScope.launch {
-                                    val total = vm.feed.size + (if (vm.streamingPreview != null) 1 else 0)
-                                    if (total > 0) {
-                                        listState.animateScrollToItem(total - 1)
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        TopAppBar(
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                            ),
+                            navigationIcon = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(onClick = onBack, modifier = Modifier.testTag("chat_back_button")) {
+                                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                                    }
+                                    Image(
+                                        painter = painterResource(id = R.drawable.app_icon),
+                                        contentDescription = "Ayan Agent",
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .border(
+                                                1.dp,
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+                                                RoundedCornerShape(8.dp)
+                                            )
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
+                            },
+                            title = {
+                                val ws = vm.workspaceStatus
+                                val sessionTitle = vm.currentSession?.title?.ifBlank { null } ?: "Ayan Agent"
+                                val cleanSubtitle = remember(
+                                    vm.folderName,
+                                    ws?.isReadable,
+                                    ws?.fileCount,
+                                    ws?.needsStoragePermission,
+                                    displayModel,
+                                    githubConnected,
+                                    githubSelectedRepo
+                                ) {
+                                    val base = when {
+                                        vm.folderName.isNullOrBlank() -> displayModel
+                                        ws?.needsStoragePermission == true -> "${vm.folderName} • অনুমতি প্রয়োজন"
+                                        ws?.isReadable == true -> "${vm.folderName} • ${ws.fileCount} files"
+                                        else -> vm.folderName!!
+                                    }
+                                    if (githubConnected && githubSelectedRepo.isNotBlank()) {
+                                        "$base • ${githubSelectedRepo.substringAfter('/')}"
+                                    } else {
+                                        base
+                                    }
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                    Text(
+                                        text = sessionTitle,
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = cleanSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (ws?.needsStoragePermission == true) MaterialTheme.colorScheme.error
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            },
+                            actions = {
+                                IconButton(
+                                    onClick = {
+                                        vm.syncWorkspaceToSettings()
+                                        onOpenEditor()
+                                    },
+                                    modifier = Modifier.testTag("chat_open_editor_button")
+                                ) {
+                                    Icon(Icons.Default.Code, contentDescription = "Open Code Editor")
+                                }
+
+                                Box {
+                                    IconButton(
+                                        onClick = { showChatOptionsMenu = true },
+                                        modifier = Modifier.testTag("chat_options_menu_button")
+                                    ) {
+                                        Icon(Icons.Default.MoreVert, contentDescription = "Chat Options")
+                                    }
+                                    DropdownMenu(
+                                        expanded = showChatOptionsMenu,
+                                        onDismissRequest = { showChatOptionsMenu = false }
+                                    ) {
+                                        val ws = vm.workspaceStatus
+                                        DropdownMenuItem(
+                                            text = {
+                                                Column(modifier = Modifier.widthIn(max = 220.dp)) {
+                                                    Text(
+                                                        text = "Folder সিলেক্ট / পরিবর্তন",
+                                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                                                    )
+                                                    Text(
+                                                        text = when {
+                                                            vm.folderName.isNullOrBlank() -> "কোনো ফোল্ডার সিলেক্ট করা নেই"
+                                                            ws?.isReadable == true -> "${vm.folderName} • ${ws.fileCount} files"
+                                                            ws?.needsStoragePermission == true -> "${vm.folderName} • অনুমতি প্রয়োজন"
+                                                            else -> vm.folderName!!
+                                                        },
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = if (ws?.needsStoragePermission == true) MaterialTheme.colorScheme.error
+                                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = if (!vm.folderName.isNullOrBlank()) Icons.Default.Folder else Icons.Default.FolderOpen,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("chat_folder_button"),
+                                            onClick = {
+                                                showChatOptionsMenu = false
+                                                showFolderDialog = true
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = {
+                                                Column(modifier = Modifier.widthIn(max = 220.dp)) {
+                                                    Text(
+                                                        text = "GitHub ও রিপোজিটরি",
+                                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                                                    )
+                                                    Text(
+                                                        text = when {
+                                                            !githubConnected -> "সংযুক্ত নয় — কানেক্ট করতে ট্যাপ করুন"
+                                                            githubSelectedRepo.isNotBlank() -> "@$githubUsername • $githubSelectedRepo ($githubSelectedBranch)"
+                                                            else -> "@$githubUsername • রিপোজিটরি সিলেক্ট করুন"
+                                                        },
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = if (githubConnected) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Default.Code,
+                                                    contentDescription = null,
+                                                    tint = if (githubConnected) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("chat_github_button"),
+                                            onClick = {
+                                                showChatOptionsMenu = false
+                                                vm.clearGitHubError()
+                                                if (githubConnected) {
+                                                    showGitHubRepoDialog = true
+                                                    if (githubRepos.isEmpty()) vm.refreshGitHubRepos()
+                                                } else {
+                                                    showGitHubConnectDialog = true
+                                                }
+                                            }
+                                        )
+                                        HorizontalDivider()
+                                        DropdownMenuItem(
+                                            text = {
+                                                Column(modifier = Modifier.widthIn(max = 200.dp)) {
+                                                    Text(
+                                                        text = "অটো অ্যাপ্রুভ (Auto-Approve)",
+                                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                                                    )
+                                                    Text(
+                                                        text = if (autoApprove) "চালু: অনুমতি ছাড়াই কাজ করবে"
+                                                        else "বন্ধ: প্রতিটি এডিটে অনুমতি চাইবে",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            },
+                                            trailingIcon = {
+                                                Switch(
+                                                    checked = autoApprove,
+                                                    onCheckedChange = { vm.setAutoApprove(it) }
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("chat_auto_approve_toggle"),
+                                            onClick = { vm.setAutoApprove(!autoApprove) }
+                                        )
+                                        DropdownMenuItem(
+                                            text = {
+                                                Column(modifier = Modifier.widthIn(max = 220.dp)) {
+                                                    Text(
+                                                        text = "Agent Skills (${vm.availableSkills.size}+)",
+                                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                                                    )
+                                                    Text(
+                                                        text = if (vm.skillsLoadedInMemory) "মেমোরিতে অটো-রেডি আছে"
+                                                        else "GitHub ও Claude Code স্কিল ইঞ্জিন",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Default.AutoAwesome,
+                                                    contentDescription = null,
+                                                    tint = ClaudeTerracotta
+                                                )
+                                            },
+                                            onClick = {
+                                                showChatOptionsMenu = false
+                                                showSkillsDialog = true
+                                            }
+                                        )
+                                        val mem = vm.agentMemory
+                                        if (mem != null && (mem.completedSteps.isNotEmpty() || mem.modifiedFiles.isNotEmpty())) {
+                                            HorizontalDivider()
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Column {
+                                                        Text(
+                                                            text = "মেমোরি রিসেট করুন",
+                                                            style = MaterialTheme.typography.bodyMedium
+                                                        )
+                                                        Text(
+                                                            text = "${mem.completedSteps.size} ধাপ • ${mem.modifiedFiles.size} ফাইল সংরক্ষিত",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
+                                                },
+                                                enabled = !vm.busy,
+                                                onClick = {
+                                                    showChatOptionsMenu = false
+                                                    vm.clearAgentMemory()
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                             }
-                            .testTag("chat_scroll_to_bottom_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        )
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+                        AnimatedVisibility(
+                            visible = vm.todos.isNotEmpty(),
+                            enter = fadeIn(tween(180)) + expandVertically(),
+                            exit = fadeOut(tween(160)) + shrinkVertically()
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.ArrowDownward,
-                                contentDescription = "Scroll to bottom",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = "নিচে যান",
-                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            TopTodoProgressBar(
+                                todos = vm.todos,
+                                onClick = { showTodosBottomSheet = true }
                             )
                         }
+
+                        AnimatedVisibility(visible = vm.workspaceStatus?.needsStoragePermission == true) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .testTag("chat_storage_permission_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Warning,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Text(
+                                        text = "ফোল্ডারের ফাইল দেখতে Storage অ্যাক্সেস অনুমতি দিন (অথবা SAF ব্যবহার করুন)।",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedButton(
+                                        onClick = { safFolderPicker.launch(null) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("SAF", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                                allFilesPermLauncher.launch(
+                                                    Intent(
+                                                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                                        Uri.parse("package:${context.packageName}")
+                                                    )
+                                                )
+                                            } else {
+                                                legacyPermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.testTag("chat_grant_storage_button")
+                                    ) {
+                                        Text("অনুমতি দিন", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        ) {
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                contentPadding = PaddingValues(vertical = 12.dp)
+                            ) {
+                                itemsIndexed(
+                                    items = vm.feed,
+                                    key = { idx, item -> "${idx}_${item.timestamp}" }
+                                ) { _, item ->
+                                    FeedMessageRow(
+                                        item = item,
+                                        onSelectQuickModel = { id, name -> vm.selectModelWithFeedback(id, name) },
+                                        onInspectActivity = { ts ->
+                                            inspectedActivityTimestamp = ts
+                                            inspectedStepId = null
+                                        },
+                                        onOpenLinkRequest = { url -> pendingLinkToOpen = url }
+                                    )
+                                }
+                                val livePreview = vm.streamingPreview
+                                if (livePreview != null) {
+                                    item(key = "streaming_live_bubble") {
+                                        StreamingBubbleRow(preview = livePreview)
+                                    }
+                                }
+                            }
+
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = showScrollToBottom,
+                                enter = fadeIn(tween(180)) + slideInVertically { it / 2 },
+                                exit = fadeOut(tween(180)) + slideOutVertically { it / 2 },
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 14.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    tonalElevation = 6.dp,
+                                    shadowElevation = 6.dp,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.38f)
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable {
+                                            autoScrollLockedOn = true
+                                            coroutineScope.launch {
+                                                val total = vm.feed.size + (if (vm.streamingPreview != null) 1 else 0)
+                                                if (total > 0) {
+                                                    listState.animateScrollToItem(total - 1)
+                                                }
+                                            }
+                                        }
+                                        .testTag("chat_scroll_to_bottom_button")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.ArrowDownward,
+                                            contentDescription = "Scroll to bottom",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = "নিচে যান",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // One-shot auto-dismissing API limit / fallback notice (never saved in chat history)
+                        val currentTransient = vm.transientNotice
+                        AnimatedVisibility(
+                            visible = currentTransient != null,
+                            enter = fadeIn(tween(180)) + slideInVertically { it / 2 },
+                            exit = fadeOut(tween(180)) + slideOutVertically { it / 2 }
+                        ) {
+                            if (currentTransient != null) {
+                                TransientNoticeBanner(
+                                    notice = currentTransient,
+                                    onDismiss = { vm.dismissTransientNotice(currentTransient.id) }
+                                )
+                            }
+                        }
+
+                        // Interactive Approval Card (shown whenever Auto-Approve is OFF and a mutating/shell tool awaits approval)
+                        val approval = vm.pendingApproval
+                        AnimatedVisibility(visible = approval != null) {
+                            if (approval != null) {
+                                ToolApprovalCard(
+                                    approval = approval,
+                                    onApproveOnce = { vm.submitApproval(ApprovalDecision.APPROVE_ONCE) },
+                                    onApproveAll = { vm.submitApproval(ApprovalDecision.APPROVE_ALL) },
+                                    onReject = { vm.submitApproval(ApprovalDecision.REJECT) }
+                                )
+                            }
+                        }
+
+                        // Interactive Clarifying Question Card (shown when the agent uses ask_user)
+                        val question = vm.pendingQuestion
+                        AnimatedVisibility(visible = question != null) {
+                            if (question != null) {
+                                UserQuestionCard(
+                                    question = question,
+                                    onSubmitAnswer = { answer -> vm.submitQuestionAnswer(answer) },
+                                    onSkip = { vm.submitQuestionAnswer("নিজের বিবেচনায় সেরা সিদ্ধান্ত নিয়ে এগিয়ে যাও।") }
+                                )
+                            }
+                        }
+
+                        // Persistent Checkpoint Resume Banner (when stopped by user or interrupted by model/limit error)
+                        val mem = vm.agentMemory
+                        val canResumeCheckpoint = !vm.busy &&
+                            approval == null &&
+                            question == null &&
+                            mem != null &&
+                            mem.status in listOf("PAUSED_BY_USER", "INTERRUPTED_ERROR") &&
+                            (mem.lastTaskGoal.isNotBlank() || mem.completedSteps.isNotEmpty())
+                        AnimatedVisibility(visible = canResumeCheckpoint) {
+                            if (mem != null) {
+                                CheckpointResumeBanner(
+                                    memory = mem,
+                                    currentModel = displayModel,
+                                    onResume = {
+                                        ensureNotificationPermissionIfNeeded()
+                                        vm.resumeCheckpoint()
+                                    }
+                                )
+                            }
+                        }
+
+                        val elapsedSecondsFlow = remember(activeSessionId) {
+                            AgentExecutionManager.elapsedSecondsFor(activeSessionId)
+                        }
+                        // Isolated Composer Dock — typing & 1s timer ticks never recompose the message LazyColumn above
+                        ChatComposerDock(
+                            busy = vm.busy,
+                            agentStatusText = vm.agentStatusText,
+                            elapsedSecondsFlow = elapsedSecondsFlow,
+                            pendingAttachments = vm.pendingAttachments,
+                            activeProviderName = activeProvider.name,
+                            displayModel = displayModel,
+                            agentEffort = agentEffort,
+                            skillsCount = vm.availableSkills.size,
+                            onRemoveAttachment = { vm.removePendingAttachment(it) },
+                            onPickImage = {
+                                imagePicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            onPickFile = { showFileDialog = true },
+                            onOpenSkills = { showSkillsDialog = true },
+                            onSendPrompt = { text ->
+                                ensureNotificationPermissionIfNeeded()
+                                vm.sendPrompt(text)
+                            },
+                            onStopAgent = { vm.stopAgent() },
+                            onOpenProviderPicker = {
+                                vm.refreshKeys()
+                                showProviderDialog = true
+                            },
+                            onOpenModelPicker = {
+                                vm.refreshKeys()
+                                showModelDialog = true
+                            },
+                            onSelectEffort = { vm.setAgentEffort(it) },
+                            savedVoiceMode = VoiceLanguageMode.fromId(savedVoiceModeId),
+                            onPersistVoiceMode = { vm.setVoiceLanguageMode(it) }
+                        )
                     }
                 }
             }
-
-            // Live Claude Code TodoWrite checklist
-            AnimatedVisibility(visible = vm.todos.isNotEmpty()) {
-                ClaudeTodoChecklistCard(todos = vm.todos)
-            }
-
-            // One-shot auto-dismissing API limit / fallback notice (never saved in chat history)
-            val currentTransient = vm.transientNotice
-            AnimatedVisibility(
-                visible = currentTransient != null,
-                enter = fadeIn(tween(180)) + slideInVertically { it / 2 },
-                exit = fadeOut(tween(180)) + slideOutVertically { it / 2 }
-            ) {
-                if (currentTransient != null) {
-                    TransientNoticeBanner(
-                        notice = currentTransient,
-                        onDismiss = { vm.dismissTransientNotice(currentTransient.id) }
-                    )
-                }
-            }
-
-            // Interactive Approval Card (shown whenever Auto-Approve is OFF and a mutating/shell tool awaits approval)
-            val approval = vm.pendingApproval
-            AnimatedVisibility(visible = approval != null) {
-                if (approval != null) {
-                    ToolApprovalCard(
-                        approval = approval,
-                        onApproveOnce = { vm.submitApproval(ApprovalDecision.APPROVE_ONCE) },
-                        onApproveAll = { vm.submitApproval(ApprovalDecision.APPROVE_ALL) },
-                        onReject = { vm.submitApproval(ApprovalDecision.REJECT) }
-                    )
-                }
-            }
-
-            // Interactive Clarifying Question Card (shown when the agent uses ask_user)
-            val question = vm.pendingQuestion
-            AnimatedVisibility(visible = question != null) {
-                if (question != null) {
-                    UserQuestionCard(
-                        question = question,
-                        onSubmitAnswer = { answer -> vm.submitQuestionAnswer(answer) },
-                        onSkip = { vm.submitQuestionAnswer("নিজের বিবেচনায় সেরা সিদ্ধান্ত নিয়ে এগিয়ে যাও।") }
-                    )
-                }
-            }
-
-            // Persistent Checkpoint Resume Banner (when stopped by user or interrupted by model/limit error)
-            val mem = vm.agentMemory
-            val canResumeCheckpoint = !vm.busy &&
-                approval == null &&
-                question == null &&
-                mem != null &&
-                mem.status in listOf("PAUSED_BY_USER", "INTERRUPTED_ERROR") &&
-                (mem.lastTaskGoal.isNotBlank() || mem.completedSteps.isNotEmpty())
-            AnimatedVisibility(visible = canResumeCheckpoint) {
-                if (mem != null) {
-                    CheckpointResumeBanner(
-                        memory = mem,
-                        currentModel = displayModel,
-                        onResume = {
-                            ensureNotificationPermissionIfNeeded()
-                            vm.resumeCheckpoint()
-                        }
-                    )
-                }
-            }
-
-            val activeSessionId = vm.currentSession?.id ?: sessionId
-            val elapsedSecondsFlow = remember(activeSessionId) {
-                AgentExecutionManager.elapsedSecondsFor(activeSessionId)
-            }
-            // Isolated Composer Dock — typing & 1s timer ticks never recompose the message LazyColumn above
-            ChatComposerDock(
-                busy = vm.busy,
-                agentStatusText = vm.agentStatusText,
-                elapsedSecondsFlow = elapsedSecondsFlow,
-                pendingAttachments = vm.pendingAttachments,
-                activeProviderName = activeProvider.name,
-                displayModel = displayModel,
-                onRemoveAttachment = { vm.removePendingAttachment(it) },
-                onPickImage = {
-                    imagePicker.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                    )
-                },
-                onPickFile = { showFileDialog = true },
-                onOpenSkills = { showSkillsDialog = true },
-                onSendPrompt = { text ->
-                    ensureNotificationPermissionIfNeeded()
-                    vm.sendPrompt(text)
-                },
-                onStopAgent = { vm.stopAgent() },
-                onOpenProviderPicker = {
-                    vm.refreshKeys()
-                    showProviderDialog = true
-                },
-                onOpenModelPicker = {
-                    vm.refreshKeys()
-                    showModelDialog = true
-                },
-                savedVoiceMode = VoiceLanguageMode.fromId(savedVoiceModeId),
-                onPersistVoiceMode = { vm.setVoiceLanguageMode(it) }
-            )
         }
     }
 
@@ -1578,6 +1678,8 @@ fun ChatDetailScreen(
             selectedProviderId = activeProvider.id,
             keyCounts = vm.apiKeysMap.mapValues { it.value.size },
             ollamaConnected = ollamaConnected,
+            baUnlimitedUnlocked = baUnlimitedUnlocked,
+            onUnlockBaUnlimited = { pass -> vm.unlockBaUnlimited(pass) },
             onConnectOllama = {
                 vm.connectOllama()
                 showModelDialog = true
@@ -1607,6 +1709,13 @@ fun ChatDetailScreen(
             onFetchModels = { vm.fetchModels(activeProvider.id, customProviders) },
             onSelectModel = { chosenModel -> vm.selectModel(chosenModel) },
             onDismiss = { showModelDialog = false }
+        )
+    }
+
+    if (showTodosBottomSheet && vm.todos.isNotEmpty()) {
+        TodosModalBottomSheet(
+            todos = vm.todos,
+            onDismiss = { showTodosBottomSheet = false }
         )
     }
 
@@ -1676,6 +1785,173 @@ fun ChatDetailScreen(
         )
     }
 
+    val activeApiWarning = vm.apiLimitWarning
+    if (activeApiWarning != null) {
+        var showRawErrorDetails by remember(activeApiWarning.id) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { vm.dismissApiLimitWarning() },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = "API Limit or Connection Warning",
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(32.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = activeApiWarning.title,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = activeApiWarning.summary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (activeApiWarning.providerName.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh
+                            ) {
+                                Text(
+                                    text = activeApiWarning.providerName,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        if (activeApiWarning.modelId.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                            ) {
+                                Text(
+                                    text = activeApiWarning.modelId,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        if (activeApiWarning.httpCode != null) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f)
+                            ) {
+                                Text(
+                                    text = "HTTP ${activeApiWarning.httpCode}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        if (activeApiWarning.rotatedKeysCount > 0) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer
+                            ) {
+                                Text(
+                                    text = "${activeApiWarning.rotatedKeysCount + 1}টি Key পরীক্ষিত",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (activeApiWarning.rawServerResponse.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { showRawErrorDetails = !showRawErrorDetails }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = if (showRawErrorDetails) "সার্ভার রেসপন্স লুকান" else "সার্ভার রেসপন্স দেখুন",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Icon(
+                                    imageVector = if (showRawErrorDetails) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                    contentDescription = "Toggle raw error details",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        AnimatedVisibility(visible = showRawErrorDetails) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            ) {
+                                SelectionContainer {
+                                    Text(
+                                        text = activeApiWarning.rawServerResponse,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 160.dp)
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(10.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.dismissApiLimitWarning()
+                        vm.refreshKeys()
+                        showModelDialog = true
+                    },
+                    modifier = Modifier.testTag("api_warning_switch_model_button")
+                ) {
+                    Text("মডেল পরিবর্তন")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { vm.dismissApiLimitWarning() },
+                    modifier = Modifier.testTag("api_warning_dismiss_button")
+                ) {
+                    Text("ঠিক আছে")
+                }
+            }
+        )
+    }
+
     val linkPromptUrl = pendingLinkToOpen
     if (linkPromptUrl != null) {
         AlertDialog(
@@ -1696,7 +1972,7 @@ fun ChatDetailScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "আপনি কি এই লিংকটি Chrome ব্রাউজারে ওপেন করতে চান?",
+                        text = "আপনি কি এই লিংকটি অ্যাপের ব্রাউজারে ওপেন করতে চান?",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -1726,34 +2002,46 @@ fun ChatDetailScreen(
                     onClick = {
                         val target = linkPromptUrl.trim()
                         pendingLinkToOpen = null
-                        val openedChrome = runCatching {
-                            val chromeIntent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
-                                setPackage("com.android.chrome")
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            context.startActivity(chromeIntent)
-                            true
-                        }.getOrDefault(false)
-                        if (!openedChrome) {
-                            runCatching {
-                                val fallbackIntent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                                context.startActivity(fallbackIntent)
-                            }
-                        }
+                        browserController.loadUrlInActiveTab(context, target)
+                        selectedBottomTab = 1
                     },
                     modifier = Modifier.testTag("link_confirm_ok_button")
                 ) {
-                    Text("OK")
+                    Text("ইন-অ্যাপ ব্রাউজার")
                 }
             },
             dismissButton = {
-                OutlinedButton(
-                    onClick = { pendingLinkToOpen = null },
-                    modifier = Modifier.testTag("link_confirm_cancel_button")
-                ) {
-                    Text("Cancel")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val target = linkPromptUrl.trim()
+                            pendingLinkToOpen = null
+                            val openedChrome = runCatching {
+                                val chromeIntent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
+                                    setPackage("com.android.chrome")
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(chromeIntent)
+                                true
+                            }.getOrDefault(false)
+                            if (!openedChrome) {
+                                runCatching {
+                                    val fallbackIntent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    context.startActivity(fallbackIntent)
+                                }
+                            }
+                        }
+                    ) {
+                        Text("Chrome")
+                    }
+                    OutlinedButton(
+                        onClick = { pendingLinkToOpen = null },
+                        modifier = Modifier.testTag("link_confirm_cancel_button")
+                    ) {
+                        Text("Cancel")
+                    }
                 }
             }
         )
@@ -1772,7 +2060,6 @@ private fun FeedMessageRow(
     val context = LocalContext.current
     val isUser = item.kind == FeedKind.USER
     var copiedAnswer by remember(item.timestamp) { mutableStateOf(false) }
-    var selectionEnabled by remember(item.timestamp) { mutableStateOf(false) }
 
     LaunchedEffect(copiedAnswer) {
         if (copiedAnswer) {
@@ -1782,11 +2069,20 @@ private fun FeedMessageRow(
     }
 
     if (item.kind == FeedKind.ACTIVITY) {
-        AgentActivityGroupCard(
-            item = item,
-            onClick = { onInspectActivity(item.timestamp) },
-            modifier = modifier
-        )
+        val steps = item.safeActivities()
+        if (steps.size <= 1) {
+            AgentSingleCommandCard(
+                item = item,
+                step = steps.firstOrNull(),
+                modifier = modifier
+            )
+        } else {
+            AgentActivityGroupCard(
+                item = item,
+                onClick = { onInspectActivity(item.timestamp) },
+                modifier = modifier
+            )
+        }
     } else if (item.kind == FeedKind.FILE || item.kind == FeedKind.COMMAND) {
         Surface(
             shape = RoundedCornerShape(12.dp),
@@ -1870,66 +2166,29 @@ private fun FeedMessageRow(
                 if (item.kind == FeedKind.ANSWER && item.text.isNotBlank()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(
-                                    if (selectionEnabled) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
-                                    else Color.Transparent
-                                )
-                                .clickable { selectionEnabled = !selectionEnabled }
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                                .testTag("answer_select_toggle")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = "Select",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (selectionEnabled) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                if (selectionEnabled) {
-                                    Icon(
-                                        painter = painterResource(id = R.drawable.ic_svg_check_circle),
-                                        contentDescription = "Selection enabled",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(12.dp)
-                                    )
-                                }
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("Ayan Agent", item.text))
+                                copiedAnswer = true
                             }
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("Ayan Agent", item.text))
-                                    copiedAnswer = true
-                                }
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (copiedAnswer) Icons.Default.Check else Icons.Default.ContentCopy,
-                                contentDescription = "Copy response",
-                                tint = if (copiedAnswer) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = if (copiedAnswer) "Copied" else "Copy",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (copiedAnswer) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (copiedAnswer) Icons.Default.Check else Icons.Default.ContentCopy,
+                            contentDescription = "Copy response",
+                            tint = if (copiedAnswer) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (copiedAnswer) "Copied" else "Copy",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (copiedAnswer) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -2030,15 +2289,7 @@ private fun FeedMessageRow(
                                 }
                             }
                         }
-                        if (selectionEnabled) {
-                            SelectionContainer {
-                                FormattedMessageContent(
-                                    text = item.text,
-                                    textColor = MaterialTheme.colorScheme.onSurface,
-                                    onOpenLinkRequest = onOpenLinkRequest
-                                )
-                            }
-                        } else {
+                        SelectionContainer {
                             FormattedMessageContent(
                                 text = item.text,
                                 textColor = MaterialTheme.colorScheme.onSurface,
@@ -2183,6 +2434,342 @@ private fun FeedMessageRow(
 }
 
 @Composable
+private fun AgentSingleCommandCard(
+    item: FeedItem,
+    step: AgentActivityStep?,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val stepKey = step?.id ?: "${item.timestamp}"
+    var expanded by remember(item.timestamp, stepKey) { mutableStateOf(false) }
+    var copiedOutput by remember(item.timestamp, stepKey) { mutableStateOf(false) }
+
+    LaunchedEffect(copiedOutput) {
+        if (copiedOutput) {
+            delay(1500)
+            copiedOutput = false
+        }
+    }
+
+    val status = step?.status ?: ActivityStepStatus.DONE
+    val isRunning = status == ActivityStepStatus.RUNNING
+    val isFailed = status == ActivityStepStatus.FAILED
+
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            isRunning -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+            isFailed -> MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
+            expanded -> MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+            else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+        },
+        animationSpec = tween(220),
+        label = "cmdCardBorder"
+    )
+    val containerBg by animateColorAsState(
+        targetValue = when {
+            isRunning -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.24f)
+            isFailed -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.16f)
+            else -> MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        animationSpec = tween(220),
+        label = "cmdCardBg"
+    )
+
+    val titleText = (step?.title?.takeIf { it.isNotBlank() } ?: item.text).ifBlank { "কমান্ড চালানো হয়েছে" }
+    val purposeText = step?.purpose?.takeIf { it.isNotBlank() }
+        ?: "কাজের প্রয়োজনে এই টুল/কমান্ডটি চালানো হয়েছে।"
+    val inputSummary = buildString {
+        if (!step?.commandOrDetail.isNullOrBlank()) {
+            append(step!!.commandOrDetail)
+        }
+        if (!step?.folderPath.isNullOrBlank()) {
+            if (isNotEmpty()) append("\n")
+            append("Folder: ${step!!.folderPath}")
+        }
+        if (!step?.targetFile.isNullOrBlank()) {
+            if (isNotEmpty()) append("\n")
+            append("File: ${step!!.targetFile}")
+        }
+    }.ifBlank { titleText }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = containerBg,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize(
+                animationSpec = spring(
+                    dampingRatio = 0.85f,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
+            .testTag("chat_command_card")
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag("chat_command_expand_toggle"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                AnimatedCommandIcon(
+                    toolName = step?.toolName.orEmpty(),
+                    title = titleText,
+                    status = when {
+                        isRunning -> CommandVisualStatus.RUNNING
+                        isFailed -> CommandVisualStatus.FAILED
+                        else -> CommandVisualStatus.SUCCESS
+                    },
+                    containerSize = 36.dp
+                )
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = titleText,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = when {
+                                isRunning -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                isFailed -> MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+                                else -> Color(0xFF16A34A).copy(alpha = 0.14f)
+                            }
+                        ) {
+                            Text(
+                                text = when {
+                                    isRunning -> "চলছে…"
+                                    isFailed -> "ব্যর্থ"
+                                    else -> "সম্পন্ন"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = when {
+                                    isRunning -> MaterialTheme.colorScheme.primary
+                                    isFailed -> MaterialTheme.colorScheme.error
+                                    else -> Color(0xFF16A34A)
+                                },
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = step?.purpose?.takeIf { it.isNotBlank() }
+                            ?: step?.commandOrDetail?.takeIf { it.isNotBlank() }
+                            ?: purposeText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "Collapse command details" else "Expand command details",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = fadeIn(tween(160)) + expandVertically(),
+                exit = fadeOut(tween(130)) + shrinkVertically()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+                    // 1. Purpose
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.34f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = "Purpose",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .padding(top = 2.dp)
+                                    .size(16.dp)
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "উদ্দেশ্য (কিসের জন্য চালানো হয়েছে)",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = purposeText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+
+                    // 2. Input / Command
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Terminal,
+                                    contentDescription = "Command input",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "ইনপুট / কমান্ড",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            SelectionContainer {
+                                Text(
+                                    text = inputSummary,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 17.sp,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+
+                    // 3. Output
+                    val rawOutput = step?.output.orEmpty()
+                    val displayOut = when {
+                        rawOutput.isNotBlank() -> rawOutput
+                        isRunning -> "আউটপুট আসছে…"
+                        else -> "(কোনো আউটপুট নেই)"
+                    }
+                    val consoleScroll = rememberScrollState()
+                    LaunchedEffect(rawOutput) {
+                        if (isRunning) {
+                            consoleScroll.scrollTo(consoleScroll.maxValue)
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "আউটপুট",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (rawOutput.isNotBlank()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("Command Output", rawOutput))
+                                            copiedOutput = true
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        .testTag("chat_command_copy_output")
+                                ) {
+                                    Icon(
+                                        imageVector = if (copiedOutput) Icons.Default.Check else Icons.Default.ContentCopy,
+                                        contentDescription = "Copy output",
+                                        tint = if (copiedOutput) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (copiedOutput) "Copied" else "Copy",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (copiedOutput) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFF0A0F1A),
+                            border = BorderStroke(1.dp, Color(0xFF263449)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp, max = 250.dp)
+                                .testTag("chat_command_output_console")
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(consoleScroll)
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(10.dp)
+                            ) {
+                                SelectionContainer {
+                                    val isDiffOut = step?.toolName == "edit_file" ||
+                                        displayOut.contains("@@ diff @@") ||
+                                        (displayOut.contains("--- a/") && displayOut.contains("+++ b/"))
+                                    if (isDiffOut) {
+                                        SyntaxTintedDiffText(text = displayOut)
+                                    } else {
+                                        Text(
+                                            text = displayOut,
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 17.sp,
+                                            color = Color(0xFFE2E8F0)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun AgentActivityGroupCard(
     item: FeedItem,
     onClick: () -> Unit,
@@ -2219,31 +2806,16 @@ private fun AgentActivityGroupCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            when {
-                isRunning -> {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                hasFailure -> {
-                    Icon(
-                        imageVector = Icons.Default.ErrorOutline,
-                        contentDescription = "Failed step",
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                else -> {
-                    Icon(
-                        imageVector = Icons.Default.CheckCircle,
-                        contentDescription = "Completed",
-                        tint = Color(0xFF16A34A),
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
+            AnimatedCommandIcon(
+                toolName = latestStep?.toolName.orEmpty(),
+                title = latestStep?.title ?: item.text,
+                status = when {
+                    isRunning -> CommandVisualStatus.RUNNING
+                    hasFailure -> CommandVisualStatus.FAILED
+                    else -> CommandVisualStatus.SUCCESS
+                },
+                containerSize = 34.dp
+            )
 
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
@@ -2691,6 +3263,8 @@ private fun ChatComposerDock(
     pendingAttachments: List<PendingAttachment>,
     activeProviderName: String,
     displayModel: String,
+    agentEffort: AgentEffort = AgentEffort.MEDIUM,
+    skillsCount: Int = 286,
     onRemoveAttachment: (PendingAttachment) -> Unit,
     onPickImage: () -> Unit,
     onPickFile: () -> Unit,
@@ -2699,6 +3273,7 @@ private fun ChatComposerDock(
     onStopAgent: () -> Unit,
     onOpenProviderPicker: () -> Unit,
     onOpenModelPicker: () -> Unit,
+    onSelectEffort: (AgentEffort) -> Unit = {},
     savedVoiceMode: VoiceLanguageMode = VoiceLanguageMode.AUTO,
     onPersistVoiceMode: (VoiceLanguageMode) -> Unit = {}
 ) {
@@ -2707,6 +3282,7 @@ private fun ChatComposerDock(
 
     var prompt by rememberSaveable { mutableStateOf("") }
     var showPlusMenu by remember { mutableStateOf(false) }
+    var showEffortMenu by remember { mutableStateOf(false) }
 
     var isVoiceListening by remember { mutableStateOf(false) }
     var voiceRmsDb by remember { mutableFloatStateOf(0f) }
@@ -2829,7 +3405,6 @@ private fun ChatComposerDock(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
-            .navigationBarsPadding()
             .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
         AnimatedVisibility(
@@ -3021,7 +3596,7 @@ private fun ChatComposerDock(
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("Claude Code Skills (${ClaudeCodeSkills.builtInSkills.size}+)") },
+                        text = { Text("Agent Skills ($skillsCount+)") },
                         leadingIcon = {
                             Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color(0xFFD97757))
                         },
@@ -3129,16 +3704,17 @@ private fun ChatComposerDock(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // Provider & Model selector pills
+        // Provider, Model & Reasoning Effort selector pills
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = MaterialTheme.colorScheme.surface,
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .border(
                         1.dp,
                         MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
@@ -3171,6 +3747,7 @@ private fun ChatComposerDock(
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
                 modifier = Modifier
                     .weight(1f)
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(999.dp))
                     .clickable(onClick = onOpenModelPicker)
                     .testTag("chat_model_button")
@@ -3193,6 +3770,95 @@ private fun ChatComposerDock(
                         tint = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.size(18.dp)
                     )
+                }
+            }
+
+            Box {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .border(
+                            1.dp,
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                            RoundedCornerShape(999.dp)
+                        )
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { showEffortMenu = true }
+                        .testTag("chat_effort_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bolt,
+                            contentDescription = "Reasoning effort",
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = agentEffort.shortLabel,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1
+                        )
+                        Icon(
+                            imageVector = Icons.Default.ArrowDropDown,
+                            contentDescription = "Select reasoning effort",
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                DropdownMenu(
+                    expanded = showEffortMenu,
+                    onDismissRequest = { showEffortMenu = false }
+                ) {
+                    AgentEffort.entries.forEach { option ->
+                        val selected = option == agentEffort
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(
+                                        text = option.label,
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                        )
+                                    )
+                                    Text(
+                                        text = option.subtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Bolt,
+                                    contentDescription = null,
+                                    tint = if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            },
+                            trailingIcon = if (selected) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = "Selected",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            } else null,
+                            onClick = {
+                                showEffortMenu = false
+                                onSelectEffort(option)
+                            },
+                            modifier = Modifier.testTag("chat_effort_option_${option.id}")
+                        )
+                    }
                 }
             }
         }
@@ -3779,359 +4445,6 @@ private fun VoiceListeningBar(
 private val ClaudeTerracotta = Color(0xFFD97757)
 
 @Composable
-private fun ClaudeSkillsStatusBar(
-    totalSkills: Int,
-    activeSkills: List<String>,
-    hasClaudeMd: Boolean,
-    claudeMdSource: String?,
-    skillsLoadedInMemory: Boolean,
-    onClick: () -> Unit
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .testTag("chat_claude_skills_bar")
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = ClaudeTerracotta.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, ClaudeTerracotta.copy(alpha = 0.42f))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AutoAwesome,
-                        contentDescription = "Claude Code Skills",
-                        tint = ClaudeTerracotta,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Text(
-                        text = "Claude Code • $totalSkills Skills",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = ClaudeTerracotta
-                    )
-                }
-            }
-
-            if (skillsLoadedInMemory) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = Color(0xFF16A34A).copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, Color(0xFF16A34A).copy(alpha = 0.4f))
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    ) {
-                        Text(
-                            text = "মেমোরিতে সেভড",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = Color(0xFF16A34A)
-                        )
-                        Icon(
-                            painter = painterResource(id = R.drawable.ic_svg_check_circle),
-                            contentDescription = "Saved in memory",
-                            tint = Color(0xFF16A34A),
-                            modifier = Modifier.size(12.dp)
-                        )
-                    }
-                }
-            }
-
-            if (hasClaudeMd) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = Color(0xFF16A34A).copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, Color(0xFF16A34A).copy(alpha = 0.4f))
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    ) {
-                        Text(
-                            text = claudeMdSource ?: "CLAUDE.md",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = Color(0xFF16A34A)
-                        )
-                        Icon(
-                            painter = painterResource(id = R.drawable.ic_svg_check_circle),
-                            contentDescription = "Project instructions loaded",
-                            tint = Color(0xFF16A34A),
-                            modifier = Modifier.size(12.dp)
-                        )
-                    }
-                }
-            }
-
-            activeSkills.forEach { sk ->
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
-                ) {
-                    Text(
-                        text = "Active: $sk",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
-                }
-            }
-
-            if (activeSkills.isEmpty()) {
-                Text(
-                    text = if (skillsLoadedInMemory) "সব স্কিল মেমোরিতে অটো-রেডি আছে ›"
-                    else "প্রফেশনাল কাজে সব স্কিল অটো রিড হবে ›",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun AgentWorkflowPipelineBanner(
-    snapshot: AgentPipelineSnapshot,
-    busy: Boolean
-) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    val isCompleted = !busy && snapshot.activeStage == AgentStage.FINAL_RESPONSE
-    val isRetrying = snapshot.activeStage == AgentStage.SELF_CORRECTION
-    val accentColor = when {
-        isCompleted -> Color(0xFF16A34A)
-        isRetrying -> Color(0xFFD97706)
-        else -> ClaudeTerracotta
-    }
-    val passedTests = remember(snapshot.testRecords) { snapshot.testRecords.count { it.passed } }
-    val totalTests = snapshot.testRecords.size
-
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp)
-            .testTag("agent_pipeline_banner")
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clickable { expanded = !expanded }
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = when {
-                        isCompleted -> Icons.Default.CheckCircle
-                        isRetrying -> Icons.Default.Warning
-                        else -> Icons.Default.Sync
-                    },
-                    contentDescription = snapshot.activeStage.title,
-                    tint = accentColor,
-                    modifier = Modifier.size(18.dp)
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "ধাপ ${snapshot.activeStage.stepNumber}/10 • ${snapshot.activeStage.title}",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = accentColor.copy(alpha = 0.14f)
-                        ) {
-                            Text(
-                                text = snapshot.intent.badgeLabel,
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = accentColor,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
-                    if (snapshot.detailNote.isNotBlank()) {
-                        Text(
-                            text = snapshot.detailNote,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                if (snapshot.selfCorrectionCount > 0) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = Color(0xFFD97706).copy(alpha = 0.16f)
-                    ) {
-                        Text(
-                            text = "Fix #${snapshot.selfCorrectionCount}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = Color(0xFFD97706),
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-                if (totalTests > 0) {
-                    val allPassed = passedTests == totalTests
-                    val testTint = if (allPassed) Color(0xFF16A34A) else MaterialTheme.colorScheme.error
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = testTint.copy(alpha = 0.14f)
-                    ) {
-                        Text(
-                            text = "Tests $passedTests/$totalTests",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = testTint,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-                Icon(
-                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = "Toggle 10-step agent pipeline",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-
-            LinearProgressIndicator(
-                progress = { snapshot.progressFraction() },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.5.dp),
-                color = accentColor,
-                trackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-            )
-
-            AnimatedVisibility(visible = expanded) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
-                        .testTag("agent_pipeline_steps_list"),
-                    verticalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    AgentStage.entries.forEach { stage ->
-                        val st = snapshot.statusFor(stage)
-                        val (icon, tint) = when (st) {
-                            StageStatus.COMPLETED -> Icons.Default.CheckCircle to Color(0xFF16A34A)
-                            StageStatus.RETRYING -> Icons.Default.Warning to Color(0xFFD97706)
-                            StageStatus.ACTIVE -> Icons.Default.Sync to ClaudeTerracotta
-                            StageStatus.SKIPPED -> Icons.Default.RadioButtonUnchecked to MaterialTheme.colorScheme.outline
-                            StageStatus.PENDING -> Icons.Default.RadioButtonUnchecked to MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.Top,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "${stage.stepNumber}",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                color = if (st == StageStatus.ACTIVE || st == StageStatus.RETRYING) tint
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.width(18.dp)
-                            )
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = st.name,
-                                tint = tint,
-                                modifier = Modifier
-                                    .padding(top = 1.dp)
-                                    .size(15.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = stage.title,
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontWeight = if (st == StageStatus.ACTIVE || st == StageStatus.RETRYING) FontWeight.Bold else FontWeight.SemiBold
-                                    ),
-                                    color = if (st == StageStatus.SKIPPED) MaterialTheme.colorScheme.outline
-                                    else MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = if (st == StageStatus.SKIPPED) "সাধারণ চ্যাট মোডে স্কিপ করা হয়েছে"
-                                    else stage.descriptionBn,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-
-                    if (snapshot.discoveredSkills.isNotEmpty()) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                        Text(
-                            text = "Skills (${snapshot.discoveredSkills.size}): ${snapshot.discoveredSkills.joinToString(", ")}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (snapshot.testRecords.isNotEmpty()) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            snapshot.testRecords.takeLast(3).forEach { rec ->
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Icon(
-                                        painter = painterResource(
-                                            id = if (rec.passed) R.drawable.ic_svg_check_circle else R.drawable.ic_svg_close_circle
-                                        ),
-                                        contentDescription = if (rec.passed) "Passed" else "Failed",
-                                        tint = if (rec.passed) Color(0xFF16A34A) else MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                    Text(
-                                        text = "${if (rec.passed) "PASS" else "FAIL"}  ${rec.command}",
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontSize = 11.sp,
-                                        color = if (rec.passed) Color(0xFF16A34A) else MaterialTheme.colorScheme.error,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun TransientNoticeBanner(
     notice: TransientNotice,
     onDismiss: () -> Unit
@@ -4178,80 +4491,280 @@ private fun TransientNoticeBanner(
 }
 
 @Composable
-private fun ClaudeTodoChecklistCard(
-    todos: List<ClaudeTodoItem>
+private fun TopTodoProgressBar(
+    todos: List<ClaudeTodoItem>,
+    onClick: () -> Unit
 ) {
-    var expanded by remember { mutableStateOf(true) }
     val doneCount = remember(todos) { todos.count { it.status == "completed" } }
+    val activeTodo = remember(todos) {
+        todos.firstOrNull { it.status == "in_progress" }
+            ?: todos.firstOrNull { it.status != "completed" }
+    }
+    val progress = remember(todos, doneCount) {
+        if (todos.isEmpty()) 0f else (doneCount.toFloat() / todos.size.toFloat()).coerceIn(0f, 1f)
+    }
+    val allCompleted = todos.isNotEmpty() && doneCount == todos.size
 
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, ClaudeTerracotta.copy(alpha = 0.38f)),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f),
+        border = BorderStroke(
+            1.dp,
+            if (allCompleted) Color(0xFF16A34A).copy(alpha = 0.4f)
+            else MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+        ),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp)
-            .testTag("chat_todo_checklist")
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .testTag("chat_top_todo_bar")
     ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { expanded = !expanded },
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Default.AutoAwesome,
-                    contentDescription = null,
-                    tint = ClaudeTerracotta,
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    text = "Claude Code Tasks ($doneCount/${todos.size})",
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
-                )
-                Icon(
-                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = "Toggle checklist",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-            if (expanded) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    todos.forEach { t ->
-                        val (icon, tint) = when (t.status) {
-                            "completed" -> Icons.Default.CheckCircle to Color(0xFF16A34A)
-                            "in_progress" -> Icons.Default.Sync to ClaudeTerracotta
-                            else -> Icons.Default.RadioButtonUnchecked to MaterialTheme.colorScheme.onSurfaceVariant
+                Surface(
+                    shape = CircleShape,
+                    color = if (allCompleted) Color(0xFF16A34A).copy(alpha = 0.14f)
+                    else MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (allCompleted) Icons.Default.TaskAlt else Icons.Default.Checklist,
+                            contentDescription = "Tasks list",
+                            tint = if (allCompleted) Color(0xFF16A34A) else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                ) {
+                    Text(
+                        text = if (allCompleted) "সব টাস্ক সম্পন্ন হয়েছে"
+                        else activeTodo?.content?.takeIf { it.isNotBlank() }
+                            ?: "চলমান টাস্ক তালিকা",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "ট্যাপ করে সম্পূর্ণ টাস্ক লিস্ট দেখুন",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (allCompleted) Color(0xFF16A34A).copy(alpha = 0.14f)
+                    else MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (activeTodo?.status == "in_progress") {
+                            Icon(
+                                imageVector = Icons.Default.Autorenew,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp)
+                            )
                         }
+                        Text(
+                            text = "$doneCount/${todos.size}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = if (allCompleted) Color(0xFF16A34A)
+                            else MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Icon(
+                            imageVector = Icons.Default.ExpandMore,
+                            contentDescription = "Open tasks dialog",
+                            tint = if (allCompleted) Color(0xFF16A34A)
+                            else MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+            }
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.5.dp),
+                color = if (allCompleted) Color(0xFF16A34A) else MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TodosModalBottomSheet(
+    todos: List<ClaudeTodoItem>,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val doneCount = remember(todos) { todos.count { it.status == "completed" } }
+    val inProgressCount = remember(todos) { todos.count { it.status == "in_progress" } }
+    val pendingCount = remember(todos) { (todos.size - doneCount - inProgressCount).coerceAtLeast(0) }
+    val progress = remember(todos, doneCount) {
+        if (todos.isEmpty()) 0f else (doneCount.toFloat() / todos.size.toFloat()).coerceIn(0f, 1f)
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.testTag("chat_todos_bottom_sheet")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.Checklist,
+                            contentDescription = "Task List",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "টাস্ক তালিকা (Task Progress)",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "$doneCount সম্পন্ন • $inProgressCount চলমান • $pendingCount বাকি",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("chat_todos_sheet_close")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close tasks sheet"
+                    )
+                }
+            }
+
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = if (doneCount == todos.size && todos.isNotEmpty()) Color(0xFF16A34A)
+                else MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant
+            )
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                itemsIndexed(todos, key = { idx, item -> "${idx}_${item.content}" }) { idx, todo ->
+                    val isDone = todo.status == "completed"
+                    val isActive = todo.status == "in_progress"
+                    val icon = when {
+                        isDone -> Icons.Default.CheckCircle
+                        isActive -> Icons.Default.Autorenew
+                        else -> Icons.Default.RadioButtonUnchecked
+                    }
+                    val tint = when {
+                        isDone -> Color(0xFF16A34A)
+                        isActive -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = when {
+                            isActive -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                            isDone -> MaterialTheme.colorScheme.surfaceContainerLow
+                            else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (isActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Icon(
                                 imageVector = icon,
-                                contentDescription = t.status,
+                                contentDescription = todo.status,
                                 tint = tint,
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier.size(20.dp)
                             )
-                            Text(
-                                text = t.content,
-                                style = MaterialTheme.typography.bodySmall.copy(
-                                    fontWeight = if (t.status == "in_progress") FontWeight.SemiBold else FontWeight.Normal
-                                ),
-                                color = if (t.status == "completed") {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                },
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "${idx + 1}. ${todo.content}",
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal
+                                    ),
+                                    color = if (isDone) MaterialTheme.colorScheme.onSurfaceVariant
+                                    else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = tint.copy(alpha = 0.14f)
+                            ) {
+                                Text(
+                                    text = when {
+                                        isDone -> "সম্পন্ন"
+                                        isActive -> "চলছে"
+                                        else -> "অপেক্ষায়"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = tint,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
                         }
                     }
                 }

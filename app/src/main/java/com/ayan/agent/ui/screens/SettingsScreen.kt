@@ -1,8 +1,13 @@
 package com.ayan.agent.ui.screens
 
+import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.webkit.CookieManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.annotation.DrawableRes
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -50,6 +55,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
@@ -65,6 +71,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -107,6 +114,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.runtime.DisposableEffect
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -127,6 +138,7 @@ import com.ayan.agent.data.TermuxBootstrap
 import com.ayan.agent.data.github.GitHubClient
 import com.ayan.agent.data.github.GitHubConnector
 import com.ayan.agent.data.github.GitHubRepo
+import com.ayan.agent.data.provider.BaUnlimitedClient
 import com.ayan.agent.data.provider.BuiltInProviders
 import com.ayan.agent.data.provider.DEFAULT_OLLAMA_BASE_URL
 import com.ayan.agent.data.provider.ModelFetcher
@@ -134,11 +146,20 @@ import com.ayan.agent.data.provider.ModelInfo
 import com.ayan.agent.data.provider.OllamaConnectStage
 import com.ayan.agent.data.provider.OllamaConnector
 import com.ayan.agent.data.provider.ProviderConfig
+import android.os.PowerManager
+import android.provider.Settings
+import com.ayan.agent.data.AgentEffort
+import com.ayan.agent.ui.components.BaUnlimitedPasswordDialog
 import com.ayan.agent.ui.components.GitHubConnectDialog
 import com.ayan.agent.ui.components.GitHubConnectTab
 import com.ayan.agent.ui.components.GitHubRepoPickerDialog
+import com.ayan.agent.ui.components.M3SelectableOptionCard
+import com.ayan.agent.ui.components.M3StatusPill
 import com.ayan.agent.ui.components.ModelPickerDialog
 import com.ayan.agent.ui.components.ProviderPickerDialog
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Psychology
 import com.ayan.agent.ui.theme.AppAccentPresets
 import com.ayan.agent.ui.theme.JetBrainsMonoFontFamily
 import com.ayan.agent.ui.theme.SuccessGreen
@@ -250,6 +271,8 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     val githubSelectedRepo: Flow<String> = store.githubSelectedRepo
     val githubSelectedBranch: Flow<String> = store.githubSelectedBranch
     val githubRepos: Flow<List<GitHubRepo>> = store.githubRepos
+    val baUnlimitedUnlocked: Flow<Boolean> = store.baUnlimitedUnlocked
+    val agentEffort: Flow<AgentEffort> = store.agentEffort
 
     var currentProviderId: String = "openrouter"
         private set
@@ -545,6 +568,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun selectProvider(id: String) {
         viewModelScope.launch {
+            if (id == "ba_unlimited" && !store.baUnlimitedUnlocked.first()) {
+                return@launch
+            }
             val prev = store.providerId.first()
             store.setProviderId(id)
             if (prev != id) {
@@ -559,6 +585,13 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+    }
+
+    suspend fun unlockBaUnlimited(password: String): Boolean =
+        store.unlockBaUnlimited(password)
+
+    fun lockBaUnlimited() {
+        viewModelScope.launch { store.lockBaUnlimited() }
     }
 
     fun setOllamaBaseUrl(url: String) {
@@ -615,6 +648,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { store.setAccentTheme(accent) }
     }
 
+    fun setAgentEffort(effort: AgentEffort) {
+        viewModelScope.launch { store.setAgentEffort(effort) }
+    }
+
     fun fetchModelsForCurrentProvider(customList: List<ProviderConfig>, onSuccess: () -> Unit = {}) {
         viewModelScope.launch {
             val snap = uiSnapshot.value
@@ -641,16 +678,44 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun addKey(key: String) {
-        val clean = key.trim()
-        if (clean.isBlank()) return
         val provId = uiSnapshot.value.providerId
+        val clean = if (provId == "ba_unlimited") {
+            BaUnlimitedClient.extractUserToken(key)
+        } else {
+            key.trim()
+        }
+        if (clean.isBlank()) return
         currentProviderId = provId
         viewModelScope.launch {
             val updatedList = updateKeysMapForProvider(provId) { list ->
-                if (!list.contains(clean)) list.add(clean)
+                list.remove(clean)
+                if (provId == "ba_unlimited") {
+                    list.add(0, clean)
+                } else {
+                    list.add(clean)
+                }
+            }
+            if (provId == "ba_unlimited") {
+                BaUnlimitedClient.clearSessionCursor("default")
             }
             keys.clear()
             keys.addAll(updatedList)
+        }
+    }
+
+    fun syncBaUnlimitedTokenFromWeb(token: String, cookieHeader: String?) {
+        val clean = BaUnlimitedClient.extractUserToken(token)
+        if (clean.isBlank()) return
+        BaUnlimitedClient.syncCookiesFromString(cookieHeader)
+        viewModelScope.launch {
+            val updatedList = updateKeysMapForProvider("ba_unlimited") { list ->
+                list.remove(clean)
+                list.add(0, clean)
+            }
+            if (uiSnapshot.value.providerId == "ba_unlimited") {
+                keys.clear()
+                keys.addAll(updatedList)
+            }
         }
     }
 
@@ -797,9 +862,13 @@ private fun SettingsLoadedSections(
     val githubSelectedRepo by vm.githubSelectedRepo.collectAsState(initial = "")
     val githubSelectedBranch by vm.githubSelectedBranch.collectAsState(initial = "main")
     val githubRepos by vm.githubRepos.collectAsState(initial = emptyList())
+    val baUnlimitedUnlocked by vm.baUnlimitedUnlocked.collectAsState(initial = false)
+    val agentEffort by vm.agentEffort.collectAsState(initial = AgentEffort.MEDIUM)
 
     var showModelPicker by remember { mutableStateOf(false) }
     var showProviderPicker by remember { mutableStateOf(false) }
+    var showBaUnlockDialog by remember { mutableStateOf(false) }
+    var showBaLoginSyncDialog by remember { mutableStateOf(false) }
     var showGitHubConnectDialog by remember { mutableStateOf(false) }
     var gitHubDialogInitialTab by remember { mutableStateOf(GitHubConnectTab.AUTHORIZE) }
     var showGitHubRepoDialog by remember { mutableStateOf(false) }
@@ -870,10 +939,19 @@ private fun SettingsLoadedSections(
                 ollamaConnected = ollamaConnected,
                 ollamaAccountLabel = ollamaAccountLabel,
                 ollamaStage = ollamaStage,
+                baUnlimitedUnlocked = baUnlimitedUnlocked,
                 modelCount = currentModelCount,
                 fetchingModels = vm.fetchingModels,
                 fetchModelsError = vm.fetchModelsError,
-                onSelectProvider = vm::selectProvider,
+                onSelectProvider = { chosenId ->
+                    if (chosenId == "ba_unlimited" && !baUnlimitedUnlocked) {
+                        showBaUnlockDialog = true
+                    } else {
+                        vm.selectProvider(chosenId)
+                    }
+                },
+                onLockBaUnlimited = vm::lockBaUnlimited,
+                onOpenBaLoginSync = { showBaLoginSyncDialog = true },
                 onOpenAllProviders = { showProviderPicker = true },
                 onConnectOllama = vm::connectOllama,
                 onCancelOllama = vm::cancelOllamaConnect,
@@ -944,6 +1022,17 @@ private fun SettingsLoadedSections(
             )
         }
 
+        item(key = "agent_effort", contentType = "agent_effort") {
+            AgentEffortSectionCard(
+                selectedEffort = agentEffort,
+                onSelectEffort = vm::setAgentEffort
+            )
+        }
+
+        item(key = "always_on_background", contentType = "always_on_background") {
+            AlwaysOnBackgroundSectionCard()
+        }
+
         item(key = "custom_provider", contentType = "custom_provider") {
             CustomProviderCard(
                 onAddCustomProvider = { name, url, defModel ->
@@ -996,9 +1085,33 @@ private fun SettingsLoadedSections(
             selectedProviderId = activeProvider.id,
             keyCounts = keyCounts,
             ollamaConnected = ollamaConnected,
+            baUnlimitedUnlocked = baUnlimitedUnlocked,
+            onUnlockBaUnlimited = vm::unlockBaUnlimited,
             onConnectOllama = { vm.connectOllama(ollamaBaseUrl) },
             onSelectProvider = vm::selectProvider,
             onDismiss = { showProviderPicker = false }
+        )
+    }
+
+    if (showBaUnlockDialog) {
+        BaUnlimitedPasswordDialog(
+            onVerifyAndUnlock = vm::unlockBaUnlimited,
+            onUnlocked = {
+                showBaUnlockDialog = false
+                vm.selectProvider("ba_unlimited")
+            },
+            onDismiss = { showBaUnlockDialog = false }
+        )
+    }
+
+    if (showBaLoginSyncDialog) {
+        BaDeepSeekLoginDialog(
+            onTokenSynced = { token, cookies ->
+                vm.syncBaUnlimitedTokenFromWeb(token, cookies)
+                showBaLoginSyncDialog = false
+                Toast.makeText(context, "BA UNLIMITED টোকেন সফলভাবে সিঙ্ক হয়েছে!", Toast.LENGTH_LONG).show()
+            },
+            onDismiss = { showBaLoginSyncDialog = false }
         )
     }
 
@@ -1429,16 +1542,16 @@ private fun SettingsSectionContainer(
     content: @Composable ColumnScope.() -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        tonalElevation = 0.dp,
+        tonalElevation = 1.dp,
         shadowElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()
             .border(
                 width = 1.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                shape = RoundedCornerShape(20.dp)
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.52f),
+                shape = RoundedCornerShape(22.dp)
             )
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -1637,10 +1750,13 @@ private fun ProvidersAndKeysCard(
     ollamaConnected: Boolean,
     ollamaAccountLabel: String,
     ollamaStage: OllamaConnectStage,
+    baUnlimitedUnlocked: Boolean,
     modelCount: Int,
     fetchingModels: Boolean,
     fetchModelsError: String?,
     onSelectProvider: (String) -> Unit,
+    onLockBaUnlimited: () -> Unit,
+    onOpenBaLoginSync: () -> Unit,
     onOpenAllProviders: () -> Unit,
     onConnectOllama: (String) -> Unit,
     onCancelOllama: () -> Unit,
@@ -1728,13 +1844,81 @@ private fun ProvidersAndKeysCard(
         ) {
             items(allProviders, key = { it.id }, contentType = { "provider_pill" }) { p ->
                 val count = keyCounts[p.id] ?: 0
-                val label = if (count > 0) "${p.name} ($count)" else p.name
+                val isBaLocked = p.id == "ba_unlimited" && !baUnlimitedUnlocked
+                val label = when {
+                    isBaLocked -> "${p.name} (Locked)"
+                    count > 0 -> "${p.name} ($count)"
+                    else -> p.name
+                }
                 SettingsChoicePill(
                     label = label,
                     selected = p.id == activeProvider.id,
-                    leadingDotColor = if (!p.requiresApiKey || count > 0) SuccessGreen else null,
+                    leadingDotColor = when {
+                        isBaLocked -> MaterialTheme.colorScheme.error
+                        !p.requiresApiKey || count > 0 -> SuccessGreen
+                        else -> null
+                    },
                     onClick = { onSelectProvider(p.id) }
                 )
+            }
+        }
+        if (activeProvider.id == "ba_unlimited" && baUnlimitedUnlocked) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.VerifiedUser,
+                            contentDescription = null,
+                            tint = if (keys.isNotEmpty()) SuccessGreen else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (keys.isNotEmpty()) {
+                                "নিজস্ব DeepSeek Web Token সংযুক্ত (${keys.size})"
+                            } else {
+                                "DeepSeek Web Session সিঙ্ক করুন"
+                            },
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = onLockBaUnlimited,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.testTag("settings_lock_ba_unlimited_button")
+                        ) {
+                            Text("লক করুন", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    Text(
+                        text = "DeepSeek ওয়েব সেশন মেয়াদোত্তীর্ণ হলে নিচের বাটনে ট্যাপ করে chat.deepseek.com-এ সাইন-ইন করলে টোকেন অটো-সেভ হবে।",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = onOpenBaLoginSync,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 46.dp)
+                            .testTag("settings_ba_login_sync_button")
+                    ) {
+                        Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("DeepSeek Login ও Token Sync", fontWeight = FontWeight.Bold)
+                    }
+                }
             }
         }
 
@@ -1756,17 +1940,22 @@ private fun ProvidersAndKeysCard(
             )
         }
 
-        val settingsContext = LocalContext.current
-        val providerKeyUrl = activeProvider.resolvedApiKeyUrl()
+            val settingsContext = LocalContext.current
+            val providerKeyUrl = activeProvider.resolvedApiKeyUrl()
 
-        Spacer(modifier = Modifier.height(12.dp))
-        Text(
-            text = if (activeProvider.requiresApiKey) "API Keys — ${activeProvider.name}"
-            else "API Keys — ${activeProvider.name} (ঐচ্ছিক / Optional)",
-            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
-        )
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = when {
+                    activeProvider.id == "ba_unlimited" -> "DeepSeek Web Token — BA UNLIMITED"
+                    activeProvider.requiresApiKey -> "API Keys — ${activeProvider.name}"
+                    else -> "API Keys — ${activeProvider.name} (ঐচ্ছিক / Optional)"
+                },
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+            )
         Text(
             text = when {
+                activeProvider.id == "ba_unlimited" ->
+                    "উপরের DeepSeek Login বাটন দিয়ে অটো-সিঙ্ক করুন অথবা userToken পেস্ট করে যোগ করুন।"
                 activeProvider.id == "ollama" ->
                     "লোকাল Ollama-তে API key ছাড়াই চলবে। Ollama Cloud বা প্রোটেক্টেড সার্ভার হলে key দিন।"
                 !activeProvider.requiresApiKey ->
@@ -2218,6 +2407,138 @@ private fun ModelAndFallbackCard(
                 )
             }
             Switch(checked = fallbackOn, onCheckedChange = onFallbackChange)
+        }
+    }
+}
+
+@Composable
+private fun AgentEffortSectionCard(
+    selectedEffort: AgentEffort,
+    onSelectEffort: (AgentEffort) -> Unit
+) {
+    SettingsSectionContainer(
+        title = "AI Reasoning Effort",
+        subtitle = "চিন্তাভাবনার গভীরতা ও সর্বোচ্চ টুল স্টেপ নির্ধারণ করুন",
+        icon = Icons.Default.Psychology
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            AgentEffort.entries.forEach { effort ->
+                M3SelectableOptionCard(
+                    selected = effort == selectedEffort,
+                    title = effort.label,
+                    subtitle = effort.subtitle,
+                    badge = "${effort.maxSteps} Steps",
+                    icon = Icons.Default.Bolt,
+                    onClick = { onSelectEffort(effort) },
+                    modifier = Modifier.testTag("settings_effort_${effort.id}")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlwaysOnBackgroundSectionCard() {
+    val context = LocalContext.current
+    var isIgnoringBattery by remember {
+        mutableStateOf(
+            runCatching {
+                val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as? PowerManager
+                pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+            }.getOrDefault(false)
+        )
+    }
+
+    val batteryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        isIgnoringBattery = runCatching {
+            val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+        }.getOrDefault(false)
+    }
+
+    SettingsSectionContainer(
+        title = "স্ক্রিন-অফ ও ব্যাকগ্রাউন্ড সচল রাখা",
+        subtitle = "ফোন লক বা স্ক্রিন বন্ধ থাকলেও AI কাজ অব্যাহত থাকবে",
+        icon = Icons.Default.BatteryChargingFull
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (isIgnoringBattery) {
+                    SuccessGreen.copy(alpha = 0.12f)
+                } else {
+                    MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f)
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (isIgnoringBattery) SuccessGreen.copy(alpha = 0.45f)
+                    else MaterialTheme.colorScheme.tertiary.copy(alpha = 0.4f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isIgnoringBattery) Icons.Default.CheckCircle else Icons.Default.BatteryChargingFull,
+                        contentDescription = null,
+                        tint = if (isIgnoringBattery) SuccessGreen else MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isIgnoringBattery) {
+                                "Unrestricted Background সক্রিয়"
+                            } else {
+                                "Battery Optimization চালু আছে"
+                            },
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                        Text(
+                            text = if (isIgnoringBattery) {
+                                "CPU ও Wi-Fi WakeLock চালু থাকায় স্ক্রিন বন্ধ থাকলেও উত্তর সম্পূর্ণ হবে।"
+                            } else {
+                                "স্ক্রিন-অফ অবস্থায় দীর্ঘ কাজ নির্বিঘ্নে চালাতে Battery Optimization থেকে ছাড় দিন।"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    M3StatusPill(
+                        label = if (isIgnoringBattery) "সক্রিয়" else "সীমিত",
+                        containerColor = if (isIgnoringBattery) SuccessGreen.copy(alpha = 0.18f)
+                        else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                        contentColor = if (isIgnoringBattery) SuccessGreen else MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+            if (!isIgnoringBattery) {
+                Button(
+                    onClick = {
+                        runCatching {
+                            batteryLauncher.launch(
+                                Intent(
+                                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                    Uri.parse("package:${context.packageName}")
+                                )
+                            )
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("settings_battery_unrestricted_button")
+                ) {
+                    Icon(Icons.Default.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Battery Optimization ছাড় দিন")
+                }
+            }
         }
     }
 }
@@ -2782,6 +3103,123 @@ private fun GitHubSectionCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Token দিয়ে কানেক্ট", fontWeight = FontWeight.SemiBold)
                 }
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun BaDeepSeekLoginDialog(
+    onTokenSynced: (token: String, cookieHeader: String?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var checkingStatus by remember { mutableStateOf("chat.deepseek.com-এ লগইন করুন — সাইন-ইন শেষ হলে টোকেন অটো-সিঙ্ক হবে") }
+    var syncedAlready by remember { mutableStateOf(false) }
+
+    fun probeToken(wv: WebView?, manualTrigger: Boolean) {
+        if (wv == null || syncedAlready) return
+        wv.evaluateJavascript("(function(){try{return localStorage.getItem('userToken')||'';}catch(e){return '';}})()") { raw ->
+            val decoded = runCatching {
+                Gson().fromJson(raw, String::class.java)
+            }.getOrNull().orEmpty()
+            val token = BaUnlimitedClient.extractUserToken(decoded)
+            if (token.isNotBlank() && token.length >= 16) {
+                syncedAlready = true
+                val cookies = runCatching {
+                    CookieManager.getInstance().getCookie("https://chat.deepseek.com")
+                }.getOrNull()
+                onTokenSynced(token, cookies)
+            } else if (manualTrigger) {
+                checkingStatus = "এখনও লগইন সম্পন্ন হয়নি। আগে chat.deepseek.com-এ লগইন করুন।"
+            }
+        }
+    }
+
+    LaunchedEffect(webViewRef) {
+        while (!syncedAlready) {
+            delay(1600L)
+            probeToken(webViewRef, manualTrigger = false)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { webViewRef?.destroy() }
+            webViewRef = null
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.background,
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    tonalElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, contentDescription = "Close")
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "DeepSeek Login & Token Sync",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = checkingStatus,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        TextButton(onClick = { probeToken(webViewRef, manualTrigger = true) }) {
+                            Text("Sync Now", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                AndroidView(
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.databaseEnabled = true
+                            settings.useWideViewPort = true
+                            settings.loadWithOverviewMode = true
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            webViewClient = object : WebViewClient() {
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    probeToken(view, manualTrigger = false)
+                                }
+                            }
+                            loadUrl("https://chat.deepseek.com/")
+                            webViewRef = this
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                )
             }
         }
     }

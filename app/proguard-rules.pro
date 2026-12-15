@@ -49,6 +49,11 @@
 # Native codec bridge
 -keep class com.ayan.agent.codec.AudioCodecBridge { *; }
 
+# Keep @JavascriptInterface bridge methods for built-in Chrome DevTools
+-keepclassmembers class com.ayan.agent.data.browser.** {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
 # Release Security Hardening: strip verbose/debug/info logs from production bytecode
 -assumenosideeffects class android.util.Log {
     public static boolean isLoggable(java.lang.String, int);

@@ -1,6 +1,8 @@
 package com.ayan.agent
 
+import android.Manifest
 import android.app.Application
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.ayan.agent.data.InstallResult
 import com.ayan.agent.data.RuntimeInstaller
@@ -10,21 +12,30 @@ import com.ayan.agent.ui.screens.SetupViewModel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 /**
- * Setup fix (2026-11-15): on a normal phone there is no Termux, so `pkg`
- * does not exist and every runtime install failed with a generic error.
- * The installer must report NO_PKG_MANAGER, and the user must be able to
- * skip setup — the Chat agent works without local runtimes.
+ * Setup & Permissions tests:
+ * - New users start with setupDone = false (must stay on SetupScreen unless skipped/completed)
+ * - All Manifest permissions (Storage, Media, Mic, Notifications, Battery) are tracked & requested
+ * - Explicit skipSetup marks setupDone = true and runtimeBypassed = true
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class SetupFixTest {
+
+    @Test
+    fun newUsersStartWithSetupDoneFalse() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val store = SettingsStore(app)
+        assertFalse("Fresh install must route new users to SetupScreen", store.setupDone.first())
+    }
 
     @Test
     fun installerReportsNoPkgManagerWhenPkgIsMissing() = runBlocking {
@@ -39,7 +50,6 @@ class SetupFixTest {
     fun storageAccessStartsUngrantedAndSettingsIntentTargetsApp() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val vm = SetupViewModel(app)
-        // No file access granted under Robolectric by default.
         assertEquals(false, vm.storageGranted)
         assertEquals(false, SetupViewModel.hasStorageAccess(app))
         val intent = vm.openStorageSettings(app)
@@ -51,6 +61,51 @@ class SetupFixTest {
     }
 
     @Test
+    fun allPermissionsTrackedAndRuntimeListCoversAllSdk34Permissions() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = SetupViewModel(app)
+
+        assertFalse(vm.allPermissionsGranted)
+        assertEquals(5, vm.totalPermissionsCount)
+        assertEquals(0, vm.grantedPermissionsCount)
+
+        val pending = vm.pendingRuntimePermissions(app)
+        assertTrue(pending.contains(Manifest.permission.RECORD_AUDIO))
+        assertTrue(pending.contains(Manifest.permission.POST_NOTIFICATIONS))
+        assertTrue(pending.contains(Manifest.permission.READ_MEDIA_IMAGES))
+        assertTrue(pending.contains(Manifest.permission.READ_MEDIA_VIDEO))
+        assertTrue(pending.contains(Manifest.permission.READ_MEDIA_AUDIO))
+
+        Shadows.shadowOf(app).grantPermissions(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.POST_NOTIFICATIONS,
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_AUDIO
+        )
+        vm.refreshAllPermissions()
+
+        assertTrue(vm.micGranted)
+        assertTrue(vm.notifGranted)
+        assertTrue(vm.mediaGranted)
+        assertTrue(vm.pendingRuntimePermissions(app).isEmpty())
+        // Special permissions (Storage & Battery) still gate full completion.
+        assertFalse(vm.allPermissionsGranted)
+        assertEquals(3, vm.grantedPermissionsCount)
+    }
+
+    @Test
+    fun legacyRemovedProviderFallsBackToOpenRouter() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val store = SettingsStore(app)
+        store.setProviderId("in_agent_unlimited")
+        store.setModelId("default")
+        assertEquals("openrouter", store.providerId.first())
+        assertEquals("", store.modelId.first())
+        store.setProviderId("openrouter")
+    }
+
+    @Test
     fun skipSetupMarksSetupDoneAndRuntimeBypassed() = runBlocking {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val vm = SetupViewModel(app)
@@ -58,14 +113,16 @@ class SetupFixTest {
 
         val deadline = System.currentTimeMillis() + 5_000L
         while (!vm.allDone.value && System.currentTimeMillis() < deadline) {
-            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
             kotlinx.coroutines.delay(50)
         }
-        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
 
         val store = SettingsStore(app)
         assertTrue("skipSetup must mark setup done", store.setupDone.first())
         assertTrue("skipSetup must mark runtime bypassed", store.runtimeBypassed.first())
+        store.setSetupDone(false)
+        store.setRuntimeBypassed(false)
     }
 
     @Test

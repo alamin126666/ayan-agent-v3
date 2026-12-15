@@ -115,4 +115,30 @@ class TermuxBootstrapTest {
         assertTrue(File(staging, "bin/bash").exists())
         assertTrue(Files.isSymbolicLink(File(staging, "bin/sh").toPath()))
     }
+
+    @Test
+    fun bundledAssetsExistAndEnsurePreinstalledExtractsOffline() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
+        assertTrue(
+            "bootstrap-aarch64.zip must be bundled inside APK assets",
+            TermuxBootstrap.hasBundledBootstrap(context, "aarch64")
+        )
+        assertTrue(
+            "bootstrap-x86_64.zip must be bundled inside APK assets",
+            TermuxBootstrap.hasBundledBootstrap(context, "x86_64")
+        )
+        org.robolectric.util.ReflectionHelpers.setStaticField(
+            android.os.Build::class.java,
+            "SUPPORTED_ABIS",
+            arrayOf("arm64-v8a")
+        )
+        TermuxBootstrap.prefixDir(context.filesDir).deleteRecursively()
+        val ok = TermuxBootstrap.ensurePreinstalledSync(context)
+        assertTrue("Offline bundled bootstrap extraction must succeed", ok)
+        assertTrue("usr/bin/bash must exist after offline extraction", TermuxBootstrap.isInstalled(context.filesDir))
+        assertTrue(
+            "usr/bin/pkg must exist after offline extraction",
+            File(TermuxBootstrap.prefixDir(context.filesDir), "bin/pkg").exists()
+        )
+    }
 }

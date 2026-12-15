@@ -647,31 +647,58 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val clean = name.trim()
         if (clean.isEmpty()) return
         viewModelScope.launch {
+            var errorMsg: String? = null
             val created: EditorFile? = withContext(Dispatchers.IO) {
                 if (activeRootPath != null) {
                     val parentDir = parentEntry?.localPath?.let { File(it) } ?: File(activeRootPath!!)
-                    val target = File(parentDir, clean)
-                    val ok = if (isDir) target.mkdirs() else {
-                        target.parentFile?.mkdirs()
-                        target.createNewFile()
+                    if (isDir) {
+                        val outcome = com.ayan.agent.data.FileSearchAndCreationHelper.createFolderSafe(parentDir, clean)
+                        if (!outcome.success || outcome.folder == null) {
+                            errorMsg = outcome.errorMessage.ifBlank { "ফোল্ডার তৈরি হয়নি" }
+                            null
+                        } else {
+                            val target = outcome.folder
+                            val rel = target.relativeTo(File(activeRootPath!!)).path
+                            EditorFile(
+                                id = target.absolutePath,
+                                name = target.name,
+                                path = "$rel/",
+                                parentPath = parentEntry?.path ?: "",
+                                isDirectory = true,
+                                depth = parentEntry?.let { it.depth + 1 } ?: 0,
+                                localPath = target.absolutePath
+                            )
+                        }
+                    } else {
+                        val target = File(parentDir, clean)
+                        val ok = runCatching {
+                            target.parentFile?.mkdirs()
+                            target.createNewFile() || target.exists()
+                        }.getOrDefault(false)
+                        if (ok) {
+                            val rel = target.relativeTo(File(activeRootPath!!)).path
+                            EditorFile(
+                                id = target.absolutePath,
+                                name = target.name,
+                                path = rel,
+                                parentPath = parentEntry?.path ?: "",
+                                isDirectory = false,
+                                depth = parentEntry?.let { it.depth + 1 } ?: 0,
+                                localPath = target.absolutePath
+                            )
+                        } else {
+                            errorMsg = "ফাইল তৈরি হয়নি (অনুমতি বা নাম যাচাই করুন)"
+                            null
+                        }
                     }
-                    if (ok || target.exists()) {
-                        val rel = target.relativeTo(File(activeRootPath!!)).path
-                        EditorFile(
-                            id = target.absolutePath,
-                            name = target.name,
-                            path = if (isDir) "$rel/" else rel,
-                            parentPath = parentEntry?.path ?: "",
-                            isDirectory = isDir,
-                            depth = parentEntry?.let { it.depth + 1 } ?: 0,
-                            localPath = target.absolutePath
-                        )
-                    } else null
                 } else if (activeRootUri != null) {
                     val parentDoc = parentEntry?.uri?.let { DocumentFile.fromTreeUri(context, it) }
                         ?: DocumentFile.fromTreeUri(context, activeRootUri!!)
                     val doc = if (isDir) parentDoc?.createDirectory(clean)
                     else parentDoc?.createFile("text/plain", clean)
+                    if (doc == null) {
+                        errorMsg = "SAF স্টোরেজে তৈরি করা যায়নি"
+                    }
                     doc?.let {
                         EditorFile(
                             id = it.uri.toString(),
@@ -687,8 +714,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
             if (parentEntry != null) expandedFolders[parentEntry.path] = true
             loadTree()
-            if (created != null && !isDir) openFile(created)
-            status = if (created != null) "$clean তৈরি হয়েছে" else "তৈরি করা যায়নি"
+            if (created != null) {
+                status = "${created.name} তৈরি হয়েছে"
+                if (!isDir) openFile(created)
+            } else {
+                status = errorMsg ?: "তৈরি করা যায়নি"
+            }
         }
     }
 

@@ -11,6 +11,7 @@ import android.os.Environment
 import android.util.Base64
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
+import com.ayan.agent.data.browser.SessionBrowserManager
 import com.ayan.agent.data.github.GitHubClient
 import com.google.gson.Gson
 import com.google.gson.JsonObject
@@ -75,7 +76,8 @@ object WorkspaceTools {
 
     private val IGNORED_DIRS = setOf(
         ".git", ".gradle", "build", "node_modules", ".idea", "__pycache__", ".dart_tool", ".cxx",
-        "vendor", ".venv", "venv", ".next", "dist", "target", ".kotlin", "Pods"
+        "vendor", ".venv", "venv", ".next", "dist", "target", ".kotlin", "Pods",
+        WorkspaceBackupManager.BACKUP_DIR_NAME
     )
 
     private val BINARY_EXTENSIONS = setOf(
@@ -258,6 +260,60 @@ object WorkspaceTools {
             """.trimIndent()
         ),
         AgentToolSpec(
+            name = "web_search",
+            description = "Search the live web (DuckDuckGo) for up-to-date documentation, packages, errors, or facts.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "query": { "type": "string", "description": "Search query string." },
+                    "max_results": { "type": "integer", "description": "Number of results to return (1-15, default 8)." }
+                  },
+                  "required": ["query"]
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "web_fetch",
+            description = "Fetch a public http/https webpage or API document cleanly as readable text without needing the UI browser.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "url": { "type": "string", "description": "Full http:// or https:// URL to fetch." },
+                    "max_chars": { "type": "integer", "description": "Maximum text characters to return (default 12000)." }
+                  },
+                  "required": ["url"]
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "list_backups",
+            description = "List automatic pre-edit/pre-delete source backups stored for the active workspace.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "path": { "type": "string", "description": "Optional relative file path filter." },
+                    "limit": { "type": "integer", "description": "Max snapshots to list (default 20)." }
+                  }
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "restore_backup",
+            description = "Restore a workspace file from an automatic snapshot backup by backup_id or relative file path.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "backup_id": { "type": "string", "description": "Exact snapshot ID from list_backups (optional if path provided)." },
+                    "path": { "type": "string", "description": "Relative file path to restore latest snapshot for." }
+                  }
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
             name = "run_command",
             description = "Execute a shell command inside the active project directory or in-app Termux shell (e.g. mkdir, ls, python3, node, php, gradle, syntax checks).",
             parametersJsonSchema = """
@@ -272,14 +328,113 @@ object WorkspaceTools {
         )
     )
 
+    val browserToolSpecs: List<AgentToolSpec> = listOf(
+        AgentToolSpec(
+            name = "browser_navigate",
+            description = "Open a URL or search query in the session's built-in Chrome browser tab and return the page title, links, inputs, buttons, and visible text.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "url": { "type": "string", "description": "http:// or https:// URL (or search query) to open in the in-app Chrome browser." }
+                  },
+                  "required": ["url"]
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "browser_read_page",
+            description = "Read the current browser page's title, URL, visible text, links, inputs, and button selectors.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "max_chars": { "type": "integer", "description": "Maximum text characters to read (default 6000)." }
+                  }
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "browser_click",
+            description = "Click a button, link, or interactive element in the built-in browser by CSS selector or visible button/link text.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "target": { "type": "string", "description": "CSS selector (e.g. #submit, a.login) or visible text on the button/link." }
+                  },
+                  "required": ["target"]
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "browser_type",
+            description = "Type text into an input or textarea in the built-in browser and optionally submit the form.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "selector": { "type": "string", "description": "CSS selector, placeholder, name, or aria-label of the input field." },
+                    "text": { "type": "string", "description": "Text to type into the field." },
+                    "submit": { "type": "boolean", "description": "Submit form or press Enter after typing (default false)." }
+                  },
+                  "required": ["selector", "text"]
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "browser_scroll",
+            description = "Scroll the active web page in the built-in browser.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "direction": { "type": "string", "enum": ["down", "up", "top", "bottom"], "description": "Scroll direction (default down)." },
+                    "amount_px": { "type": "integer", "description": "Pixels to scroll for up/down (default 600)." }
+                  }
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "browser_eval_js",
+            description = "Run JavaScript on the active page in the built-in browser and inspect the returned result.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "script": { "type": "string", "description": "JavaScript snippet to evaluate inside the current page." }
+                  },
+                  "required": ["script"]
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "browser_devtools",
+            description = "Inspect built-in Chrome DevTools telemetry: Console errors/logs, Network fetch/XHR requests, Sources (HTML/JS/CSS), DOM Elements HTML, or Storage (cookies/localStorage/sessionStorage).",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "section": { "type": "string", "enum": ["all", "console", "network", "sources", "elements", "storage"], "description": "DevTools section to inspect (default all)." }
+                  }
+                }
+            """.trimIndent()
+        )
+    )
+
     val runCommandToolSpec: AgentToolSpec = agentToolSpecs.last()
 
     val noWorkspaceToolSpecs: List<AgentToolSpec> = listOf(
         agentToolSpecs.first { it.name == "read_skill" },
         agentToolSpecs.first { it.name == "todo_write" },
         agentToolSpecs.first { it.name == "ask_user" },
+        agentToolSpecs.first { it.name == "web_search" },
+        agentToolSpecs.first { it.name == "web_fetch" },
         runCommandToolSpec
-    )
+    ) + browserToolSpecs
+
+    val fullAgentToolSpecs: List<AgentToolSpec>
+        get() = agentToolSpecs + browserToolSpecs
 
     val githubToolSpecs: List<AgentToolSpec> = listOf(
         AgentToolSpec(
@@ -402,19 +557,56 @@ object WorkspaceTools {
             """.trimIndent()
         ),
         AgentToolSpec(
-            name = "github_issues_prs",
-            description = "List open/closed Issues & Pull Requests, or create a new Issue or Pull Request on the connected GitHub repository.",
+            name = "github_create_repo",
+            description = "Create a new GitHub repository under the connected GitHub account.",
             parametersJsonSchema = """
                 {
                   "type": "object",
                   "properties": {
-                    "action": { "type": "string", "enum": ["list", "create_issue", "create_pr"], "description": "Action to perform (default list)." },
+                    "name": { "type": "string", "description": "New repository name." },
+                    "description": { "type": "string", "description": "Optional repository description." },
+                    "private": { "type": "boolean", "description": "Create as private repository (default false)." },
+                    "auto_init": { "type": "boolean", "description": "Initialize repository with README (default true)." }
+                  },
+                  "required": ["name"]
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "github_edit_file",
+            description = "Surgically edit an existing file on GitHub by replacing an exact substring and committing directly.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "path": { "type": "string", "description": "File path in the repository." },
+                    "old_string": { "type": "string", "description": "Exact existing text to replace." },
+                    "new_string": { "type": "string", "description": "Replacement text." },
+                    "commit_message": { "type": "string", "description": "Git commit message." },
+                    "repo": { "type": "string", "description": "Optional 'owner/repo'. Defaults to selected GitHub repository." },
+                    "branch": { "type": "string", "description": "Optional target branch." },
+                    "replace_all": { "type": "boolean", "description": "Replace all occurrences (default false)." }
+                  },
+                  "required": ["path", "old_string", "new_string", "commit_message"]
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "github_issues_prs",
+            description = "List Issues/PRs, create an Issue or Pull Request, add a comment, merge a PR, or close/reopen an Issue/PR on GitHub.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "action": { "type": "string", "enum": ["list", "create_issue", "create_pr", "comment", "merge_pr", "close", "reopen"], "description": "Action to perform (default list)." },
                     "repo": { "type": "string", "description": "Optional 'owner/repo'." },
                     "state": { "type": "string", "description": "Filter state when listing: open, closed, all (default open)." },
-                    "title": { "type": "string", "description": "Issue or PR title (required for create_issue/create_pr)." },
-                    "body": { "type": "string", "description": "Issue or PR description." },
+                    "number": { "type": "integer", "description": "Issue or PR number (required for comment, merge_pr, close, reopen)." },
+                    "title": { "type": "string", "description": "Issue/PR title (or commit title when merging PR)." },
+                    "body": { "type": "string", "description": "Issue/PR description or comment text." },
                     "head": { "type": "string", "description": "Source branch for PR (required for create_pr)." },
-                    "base": { "type": "string", "description": "Target branch for PR (defaults to main/selected branch)." }
+                    "base": { "type": "string", "description": "Target branch for PR (defaults to main/selected branch)." },
+                    "merge_method": { "type": "string", "enum": ["merge", "squash", "rebase"], "description": "PR merge strategy (default merge)." }
                   }
                 }
             """.trimIndent()
@@ -660,10 +852,10 @@ object WorkspaceTools {
 
     fun requiresApproval(toolName: String, argumentsJson: String): Boolean {
         val clean = toolName.trim()
-        if (clean in setOf("write_file", "edit_file", "delete_file", "create_folder", "run_command")) {
+        if (clean in setOf("write_file", "edit_file", "delete_file", "create_folder", "restore_backup", "run_command")) {
             return true
         }
-        if (clean in setOf("github_write_file", "github_delete_file", "github_create_branch")) {
+        if (clean in setOf("github_write_file", "github_edit_file", "github_delete_file", "github_create_branch", "github_create_repo")) {
             return true
         }
         if (clean == "github_issues_prs") {
@@ -672,7 +864,7 @@ object WorkspaceTools {
                 else gson.fromJson(argumentsJson, JsonObject::class.java)
                     ?.get("action")?.takeIf { !it.isJsonNull }?.asString.orEmpty().trim()
             }.getOrDefault("")
-            return action == "create_issue" || action == "create_pr"
+            return action in setOf("create_issue", "create_pr", "comment", "merge_pr", "close", "reopen")
         }
         return false
     }
@@ -775,13 +967,51 @@ object WorkspaceTools {
                     previewText = "Branch '$newBr' from '$fromBr'"
                 )
             }
+            "restore_backup" -> {
+                val target = str("backup_id").ifBlank { str("path").ifBlank { "latest snapshot" } }
+                ApprovalDetails(
+                    toolName = "restore_backup",
+                    actionLabel = "স্বয়ংক্রিয় ব্যাকআপ থেকে ফাইল রিস্টোর করবে",
+                    targetLabel = target,
+                    previewText = "Restore snapshot: $target"
+                )
+            }
+            "github_create_repo" -> {
+                val name = str("name").ifBlank { "new-repo" }
+                val isPriv = runCatching { args.get("private")?.takeIf { !it.isJsonNull }?.asBoolean ?: false }.getOrDefault(false)
+                ApprovalDetails(
+                    toolName = "github_create_repo",
+                    actionLabel = "নতুন GitHub রিপোজিটরি তৈরি করবে",
+                    targetLabel = name,
+                    previewText = "${if (isPriv) "Private" else "Public"} repo: $name\n${str("description")}".trim()
+                )
+            }
+            "github_edit_file" -> {
+                val path = str("path").ifBlank { "unknown" }
+                val repo = str("repo").ifBlank { "selected repo" }
+                val msg = str("commit_message").ifBlank { "Edit $path" }
+                ApprovalDetails(
+                    toolName = "github_edit_file",
+                    actionLabel = "GitHub ফাইল এডিট করে কমিট করবে",
+                    targetLabel = "$repo/$path",
+                    previewText = "Commit: $msg\n\n${buildUnifiedSnippetDiff(str("old_string"), str("new_string"), 6)}"
+                )
+            }
             "github_issues_prs" -> {
                 val action = str("action")
-                val title = str("title").ifBlank { "Untitled" }
-                val isPr = action == "create_pr"
+                val num = str("number").ifBlank { args.get("number")?.takeIf { !it.isJsonNull }?.asString.orEmpty() }
+                val title = str("title").ifBlank { if (num.isNotBlank()) "#$num" else "Untitled" }
+                val label = when (action) {
+                    "create_pr" -> "GitHub Pull Request তৈরি করবে"
+                    "comment" -> "GitHub #$num-এ কমেন্ট করবে"
+                    "merge_pr" -> "GitHub PR #$num মার্জ করবে"
+                    "close" -> "GitHub #$num ক্লোজ করবে"
+                    "reopen" -> "GitHub #$num আবার ওপেন করবে"
+                    else -> "GitHub Issue তৈরি করবে"
+                }
                 ApprovalDetails(
                     toolName = "github_issues_prs",
-                    actionLabel = if (isPr) "GitHub Pull Request তৈরি করবে" else "GitHub Issue তৈরি করবে",
+                    actionLabel = label,
                     targetLabel = title,
                     previewText = str("body").ifBlank { title }.take(340)
                 )
@@ -938,7 +1168,8 @@ object WorkspaceTools {
             status.isReadable -> ClaudeCodeSkills.loadWorkspaceContext(context, folderPath, folderUri)
             else -> WorkspaceClaudeContext()
         }
-        val allSkills = ClaudeCodeSkills.allAvailableSkills(claudeCtx.workspaceSkills)
+        ClaudeCodeSkills.ensureCatalogLoaded(context)
+        val allSkills = ClaudeCodeSkills.allAvailableSkills(claudeCtx.workspaceSkills, context)
         val matchedSkills = ClaudeCodeSkills.matchSkillsForPrompt(latestUserPrompt, allSkills, maxMatched = 4)
 
         sb.appendLine()
@@ -953,7 +1184,7 @@ object WorkspaceTools {
         when {
             !status.hasFolderSelected -> {
                 sb.appendLine("No project folder is selected yet. Ask the user to tap the folder pill in the top bar if they want you to inspect/edit project files.")
-                sb.appendLine("However, you CAN still call `run_command`, `read_skill`, and `todo_write` directly.")
+                sb.appendLine("However, you CAN still call `run_command`, `web_search`, `web_fetch`, `read_skill`, and `todo_write` directly.")
             }
             !status.isReadable -> {
                 sb.appendLine("Selected folder: ${status.displayName} (${status.pathOrUri})")
@@ -961,7 +1192,7 @@ object WorkspaceTools {
                 if (status.needsStoragePermission) {
                     sb.appendLine("Tell the user to tap the 'অনুমতি দিন' button right below the top bar so Ayan Agent can read and edit files in ${status.displayName}.")
                 }
-                sb.appendLine("Note: `run_command`, `read_skill`, and `todo_write` are still available, and attached files/screenshots remain visible.")
+                sb.appendLine("Note: `run_command`, `web_search`, `web_fetch`, `read_skill`, and `todo_write` are still available, and attached files/screenshots remain visible.")
             }
             else -> {
                 sb.appendLine("Active project folder: ${status.displayName} (${status.pathOrUri})")
@@ -983,10 +1214,21 @@ object WorkspaceTools {
                 }
                 sb.appendLine()
                 sb.appendLine("=== AUTONOMOUS CLAUDE CODE TOOLBOX ===")
-                sb.appendLine("You HAVE full live access to inspect, edit, search, glob, create folders/files, delete files, ask clarifying questions, and run shell commands in this folder.")
-                sb.appendLine("Tools: glob_files(pattern, path), search_files(query, path), list_files(path), read_file(path, start_line, end_line), create_folder(path), write_file(path, content), edit_file(path, old_string, new_string, replace_all), delete_file(path), todo_write(todos), read_skill(skill_name, reference_file), ask_user(question, options, context_note), run_command(command).")
+                sb.appendLine("You HAVE full live access to inspect, edit, search, glob, create folders/files, delete files, restore backups, search the web, ask clarifying questions, and run shell commands in this folder.")
+                sb.appendLine("Tools: glob_files(pattern, path), search_files(query, path), list_files(path), read_file(path, start_line, end_line), create_folder(path), write_file(path, content), edit_file(path, old_string, new_string, replace_all), delete_file(path), list_backups(path, limit), restore_backup(backup_id, path), web_search(query, max_results), web_fetch(url, max_chars), todo_write(todos), read_skill(skill_name, reference_file), ask_user(question, options, context_note), run_command(command).")
+                sb.appendLine("Automatic Backups: Every overwrite/edit/delete via `write_file`, `edit_file`, or `delete_file` automatically snapshots the previous file version so you can inspect (`list_backups`) or roll back (`restore_backup`) anytime.")
             }
         }
+
+        sb.appendLine()
+        sb.appendLine("=== LIVE WEB SEARCH & WEB FETCH ===")
+        sb.appendLine("Use `web_search(query)` for real-time internet search and `web_fetch(url)` to read documentation, articles, or JSON/HTML pages directly without needing UI clicks.")
+
+        sb.appendLine()
+        sb.appendLine("=== IN-APP CHROME BROWSER & DEVTOOLS ===")
+        sb.appendLine("This chat session has a live built-in Chrome-style Browser + DevTools tab (`Chat | Browser` bottom navigation).")
+        sb.appendLine("Whenever the user asks to browse a website, open a URL, inspect/test a web app, click/fill forms, scrape DOM, or debug frontend Console/Network/Storage errors, use: `browser_navigate`, `browser_read_page`, `browser_click`, `browser_type`, `browser_scroll`, `browser_eval_js`, `browser_devtools`.")
+        sb.appendLine("Always read `browser_read_page` before clicking/typing and report browser findings clearly in Bengali.")
 
         sb.appendLine()
         if (githubConnected) {
@@ -998,8 +1240,8 @@ object WorkspaceTools {
             } else {
                 sb.appendLine("Active Selected Repository: None selected yet (call `github_list_repos` to inspect user's repositories or pass `owner/repo` directly).")
             }
-            sb.appendLine("GitHub Tools Enabled: github_list_repos, github_list_files, github_read_file, github_search_code, github_write_file, github_delete_file, github_list_commits_branches, github_create_branch, github_issues_prs.")
-            sb.appendLine("You CAN inspect code, search, read/edit/commit files, list commits/branches, create branches, and manage Issues & PRs directly on GitHub!")
+            sb.appendLine("GitHub Tools Enabled: github_list_repos, github_create_repo, github_list_files, github_read_file, github_search_code, github_write_file, github_edit_file, github_delete_file, github_list_commits_branches, github_create_branch, github_issues_prs.")
+            sb.appendLine("You CAN create repositories, inspect/search code, read/edit/commit/delete files, create branches, and manage Issues & PRs (create, comment, merge, close, reopen) directly on GitHub!")
         } else {
             sb.appendLine("=== GITHUB INTEGRATION ===")
             sb.appendLine("Status: NOT CONNECTED. GitHub repository tools are DISABLED.")
@@ -1035,7 +1277,7 @@ object WorkspaceTools {
         sb.appendLine("Step 7 [Run Tests]: After writing/editing files, ALWAYS run Build, Syntax, Lint, or Functional Tests in Termux via `run_command` (e.g. `node --check`, `python3 -m py_compile`, `pytest`, `php -l`, `gradle`, `tsc --noEmit`, or running the script/test suite).")
         sb.appendLine("Step 8 [Self-Correction]: If ANY command or test fails (non-zero exit code) or reports an error, inspect the error, fix the code immediately via `edit_file` / `write_file`, and RE-RUN the test via `run_command` until 0 errors remain.")
         sb.appendLine("Step 9 [Verify Completion]: Confirm all tests pass cleanly and mark all `todo_write` items `completed`.")
-        sb.appendLine("Step 10 [Final Response]: Report to the user using clean formatting (`#`/`##` headings, `**bold**`, `- [x]` checklists, `:::diff` for bug fixes/edits, and a `:::review সম্পূর্ণ কাজের রিভিউ ... :::` summary box) clearly listing: (a) কী কী কাজ সম্পন্ন হয়েছে, (b) কোন ফাইলগুলো তৈরি/আপডেট হয়েছে, এবং (c) কী কী Build/Syntax/Functional Test চালানো হয়েছে ও সব টেস্ট সফল হয়েছে কিনা।")
+        sb.appendLine("Step 10 [Final Response]: Report to the user using clean formatting (`#`/`##` headings, `**bold**`, `- [x]` checklists, `:::diff` for bug fixes/edits, and a multiline `:::review সম্পূর্ণ কাজের রিভিউ` block closed with `:::` on its own final line — never prefix `###` before `:::` or attach `:::` to a title/sentence) clearly listing: (a) কী কী কাজ সম্পন্ন হয়েছে, (b) কোন ফাইলগুলো তৈরি/আপডেট হয়েছে, এবং (c) কী কী Build/Syntax/Functional Test চালানো হয়েছে ও সব টেস্ট সফল হয়েছে কিনা।")
         sb.appendLine("CLEAN SCRIPT & LANGUAGE PURITY (CRITICAL): Write natural, grammatically clean, complete Bengali words (never clipped words like 'চাল' instead of 'চালানোর'). Keep English technical terms and paths separated with spaces or backticks (e.g. `` `demo` ফোল্ডারে ``, ``এটি সম্পূর্ণ responsive`` — NEVER attach Bengali matras directly to English words like `Receiptে` or `` `demo`ে ``). NEVER mix Chinese/CJK, Arabic, Cyrillic, or stray combining marks (`◌`), and NEVER output stray `[]`, `[Processing...]`, `\\[`/`\\]` LaTeX filler, or pause mid-task.")
         sb.appendLine("If your model runtime does not emit native tool calls, emit `<tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>` blocks and wait for tool results.")
 
@@ -1091,7 +1333,8 @@ object WorkspaceTools {
         folderUri: String?,
         toolName: String,
         argumentsJson: String,
-        onOutputLine: (String) -> Unit = {}
+        onOutputLine: (String) -> Unit = {},
+        sessionId: String = "default"
     ): ToolExecutionResult = withContext(Dispatchers.IO) {
         val args = runCatching {
             if (argumentsJson.isBlank()) JsonObject()
@@ -1108,8 +1351,9 @@ object WorkspaceTools {
             runCatching { args.get(key)?.takeIf { !it.isJsonNull }?.asBoolean ?: default }.getOrDefault(default)
 
         val cleanTool = toolName.trim()
-        val isGlobalOrGitHubTool = cleanTool in setOf("run_command", "read_skill", "todo_write", "ask_user") ||
-            cleanTool.startsWith("github_")
+        val isGlobalOrGitHubTool = cleanTool in setOf("run_command", "read_skill", "todo_write", "ask_user", "web_search", "web_fetch") ||
+            cleanTool.startsWith("github_") ||
+            cleanTool.startsWith("browser_")
         if (folderPath.isNullOrBlank() && folderUri.isNullOrBlank() && !isGlobalOrGitHubTool) {
             return@withContext ToolExecutionResult(
                 feedKind = FeedKind.FILE,
@@ -1183,11 +1427,71 @@ object WorkspaceTools {
                 val cmd = strArg("command")
                 execRunCommand(context, folderPath, cmd, onOutputLine)
             }
+            "browser_navigate" -> {
+                val url = strArg("url")
+                val res = SessionBrowserManager.forSession(sessionId).agentNavigate(context, url)
+                ToolExecutionResult(FeedKind.COMMAND, res.summary, res.output, res.success)
+            }
+            "browser_read_page" -> {
+                val maxChars = intArg("max_chars", 6000)
+                val res = SessionBrowserManager.forSession(sessionId).agentReadPage(context, maxChars)
+                ToolExecutionResult(FeedKind.COMMAND, res.summary, res.output, res.success)
+            }
+            "browser_click" -> {
+                val target = strArg("target")
+                val res = SessionBrowserManager.forSession(sessionId).agentClick(context, target)
+                ToolExecutionResult(FeedKind.COMMAND, res.summary, res.output, res.success)
+            }
+            "browser_type" -> {
+                val sel = strArg("selector")
+                val txt = strArg("text")
+                val submit = boolArg("submit", false)
+                val res = SessionBrowserManager.forSession(sessionId).agentType(context, sel, txt, submit)
+                ToolExecutionResult(FeedKind.COMMAND, res.summary, res.output, res.success)
+            }
+            "browser_scroll" -> {
+                val dir = strArg("direction", "down")
+                val amount = intArg("amount_px", 600)
+                val res = SessionBrowserManager.forSession(sessionId).agentScroll(context, dir, amount)
+                ToolExecutionResult(FeedKind.COMMAND, res.summary, res.output, res.success)
+            }
+            "browser_eval_js" -> {
+                val script = strArg("script")
+                val res = SessionBrowserManager.forSession(sessionId).agentEvalJs(context, script)
+                ToolExecutionResult(FeedKind.COMMAND, res.summary, res.output, res.success)
+            }
+            "browser_devtools" -> {
+                val sec = strArg("section", "all")
+                val res = SessionBrowserManager.forSession(sessionId).agentInspectDevTools(context, sec)
+                ToolExecutionResult(FeedKind.COMMAND, res.summary, res.output, res.success)
+            }
+            "web_search" -> {
+                val query = strArg("query")
+                val maxResults = intArg("max_results", 8)
+                execWebSearch(query, maxResults)
+            }
+            "web_fetch" -> {
+                val url = strArg("url")
+                val maxChars = intArg("max_chars", 12_000)
+                execWebFetch(url, maxChars)
+            }
+            "list_backups" -> {
+                val rel = strArg("path", "")
+                val limit = intArg("limit", 20)
+                execListBackups(context, folderPath, folderUri, rel, limit)
+            }
+            "restore_backup" -> {
+                val backupId = strArg("backup_id", "")
+                val rel = strArg("path", "")
+                execRestoreBackup(context, folderPath, folderUri, backupId, rel)
+            }
             "github_list_repos",
+            "github_create_repo",
             "github_list_files",
             "github_read_file",
             "github_search_code",
             "github_write_file",
+            "github_edit_file",
             "github_delete_file",
             "github_list_commits_branches",
             "github_create_branch",
@@ -1354,6 +1658,14 @@ object WorkspaceTools {
         if (relPath.isBlank()) {
             return ToolExecutionResult(FeedKind.FILE, "write_file: missing path", "Error: 'path' is required.", false)
         }
+        val backupId = WorkspaceBackupManager.backupBeforeMutation(
+            context = context,
+            folderPath = folderPath,
+            folderUri = folderUri,
+            relativePath = relPath,
+            operation = "write_file"
+        )
+        val backupSuffix = if (backupId != null) " (auto-backup: $backupId)" else ""
         if (!folderPath.isNullOrBlank()) {
             val root = File(folderPath)
             val target = resolveSafeLocal(root, relPath)
@@ -1364,7 +1676,7 @@ object WorkspaceTools {
                 ToolExecutionResult(
                     feedKind = FeedKind.FILE,
                     summaryTitle = "Saved $relPath (${content.lines().size} lines)",
-                    outputForModel = "Successfully wrote ${content.length} chars to '$relPath'.",
+                    outputForModel = "Successfully wrote ${content.length} chars to '$relPath'.$backupSuffix",
                     success = true
                 )
             }.getOrElse {
@@ -1400,7 +1712,7 @@ object WorkspaceTools {
                 ToolExecutionResult(
                     feedKind = FeedKind.FILE,
                     summaryTitle = "Saved $relPath (${content.lines().size} lines)",
-                    outputForModel = "Successfully wrote ${content.length} chars to '$relPath'.",
+                    outputForModel = "Successfully wrote ${content.length} chars to '$relPath'.$backupSuffix",
                     success = true
                 )
             }.getOrElse {
@@ -1494,6 +1806,14 @@ object WorkspaceTools {
         if (relPath.isBlank()) {
             return ToolExecutionResult(FeedKind.FILE, "delete_file: missing path", "Error: 'path' is required.", false)
         }
+        val backupId = WorkspaceBackupManager.backupBeforeMutation(
+            context = context,
+            folderPath = folderPath,
+            folderUri = folderUri,
+            relativePath = relPath,
+            operation = "delete_file"
+        )
+        val backupSuffix = if (backupId != null) " (auto-backup: $backupId)" else ""
         if (!folderPath.isNullOrBlank()) {
             val root = File(folderPath)
             val target = resolveSafeLocal(root, relPath)
@@ -1508,7 +1828,7 @@ object WorkspaceTools {
             return ToolExecutionResult(
                 feedKind = FeedKind.FILE,
                 summaryTitle = if (deleted) "Deleted $relPath" else "Delete failed: $relPath",
-                outputForModel = if (deleted) "Deleted '$relPath'." else "Failed to delete '$relPath'.",
+                outputForModel = if (deleted) "Deleted '$relPath'.$backupSuffix" else "Failed to delete '$relPath'.",
                 success = deleted
             )
         } else {
@@ -1520,10 +1840,105 @@ object WorkspaceTools {
             return ToolExecutionResult(
                 feedKind = FeedKind.FILE,
                 summaryTitle = if (deleted) "Deleted $relPath" else "Delete failed: $relPath",
-                outputForModel = if (deleted) "Deleted '$relPath'." else "Failed to delete '$relPath'.",
+                outputForModel = if (deleted) "Deleted '$relPath'.$backupSuffix" else "Failed to delete '$relPath'.",
                 success = deleted
             )
         }
+    }
+
+    private suspend fun execWebSearch(query: String, maxResults: Int): ToolExecutionResult {
+        val clean = query.trim()
+        if (clean.isEmpty()) {
+            return ToolExecutionResult(FeedKind.COMMAND, "Web search: empty query", "Error: 'query' is required.", false)
+        }
+        return runCatching {
+            val res = WebSearchTools.searchWeb(clean, maxResults)
+            val ok = !res.startsWith("Error:")
+            ToolExecutionResult(
+                feedKind = FeedKind.COMMAND,
+                summaryTitle = "Web Search: $clean",
+                outputForModel = res,
+                success = ok
+            )
+        }.getOrElse { err ->
+            ToolExecutionResult(
+                feedKind = FeedKind.COMMAND,
+                summaryTitle = "Web Search failed",
+                outputForModel = "Web search error: ${err.message}",
+                success = false
+            )
+        }
+    }
+
+    private suspend fun execWebFetch(url: String, maxChars: Int): ToolExecutionResult {
+        val clean = url.trim()
+        if (clean.isEmpty()) {
+            return ToolExecutionResult(FeedKind.COMMAND, "Web fetch: empty url", "Error: 'url' is required.", false)
+        }
+        return runCatching {
+            val res = WebSearchTools.fetchWebPage(clean, maxChars)
+            val ok = !res.startsWith("Error:")
+            ToolExecutionResult(
+                feedKind = FeedKind.COMMAND,
+                summaryTitle = "Fetched $clean",
+                outputForModel = res,
+                success = ok
+            )
+        }.getOrElse { err ->
+            ToolExecutionResult(
+                feedKind = FeedKind.COMMAND,
+                summaryTitle = "Web Fetch failed",
+                outputForModel = "Web fetch error for '$clean': ${err.message}",
+                success = false
+            )
+        }
+    }
+
+    private fun execListBackups(
+        context: Context,
+        folderPath: String?,
+        folderUri: String?,
+        filterPath: String,
+        limit: Int
+    ): ToolExecutionResult {
+        val entries = WorkspaceBackupManager.listBackups(context, folderPath, folderUri, filterPath, limit)
+        val df = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        val out = if (entries.isEmpty()) {
+            "No automatic source backups found yet."
+        } else {
+            entries.joinToString("\n") { e ->
+                val loc = if (e.storedInPrivateFallback) "private-fallback" else ".ayan_backup"
+                "- id=${e.id} | path=${e.relativePath} | op=${e.operation} | size=${formatSize(e.sizeBytes)} | time=${df.format(java.util.Date(e.createdAt))} | store=$loc"
+            }
+        }
+        return ToolExecutionResult(
+            feedKind = FeedKind.FILE,
+            summaryTitle = "Backups (${entries.size} snapshots)",
+            outputForModel = out,
+            success = true
+        )
+    }
+
+    private fun execRestoreBackup(
+        context: Context,
+        folderPath: String?,
+        folderUri: String?,
+        backupId: String,
+        relPath: String
+    ): ToolExecutionResult {
+        val (ok, msg) = WorkspaceBackupManager.restoreBackup(
+            context = context,
+            folderPath = folderPath,
+            folderUri = folderUri,
+            backupId = backupId.ifBlank { null },
+            relativePath = relPath.ifBlank { null }
+        )
+        return ToolExecutionResult(
+            feedKind = FeedKind.FILE,
+            summaryTitle = if (ok) "Restored backup" else "Backup restore failed",
+            outputForModel = msg,
+            success = ok
+        )
     }
 
     private suspend fun execRunCommand(
@@ -1635,6 +2050,15 @@ object WorkspaceTools {
             originalText.substring(0, firstIdx) + newString + originalText.substring(firstIdx + oldString.length)
         }
 
+        val backupId = WorkspaceBackupManager.backupBeforeMutation(
+            context = context,
+            folderPath = folderPath,
+            folderUri = folderUri,
+            relativePath = relPath,
+            operation = "edit_file"
+        )
+        val backupSuffix = if (backupId != null) " (auto-backup: $backupId)" else ""
+
         val writeOk = runCatching {
             if (localTarget != null) {
                 localTarget.writeText(updatedText, Charsets.UTF_8)
@@ -1666,7 +2090,7 @@ object WorkspaceTools {
                 appendLine("+++ b/$relPath")
                 appendLine(diffText)
                 appendLine()
-                append("Successfully applied $countApplied surgical edit(s) to '$relPath'.")
+                append("Successfully applied $countApplied surgical edit(s) to '$relPath'.$backupSuffix")
             },
             success = true
         )
@@ -1769,12 +2193,17 @@ object WorkspaceTools {
         val children = runCatching { dir.listFiles() }.getOrNull() ?: return
         for (child in children) {
             if (out.size >= limit) return
+            val rel = runCatching { child.relativeTo(root).path.replace('\\', '/') }.getOrDefault(child.name)
             if (child.isDirectory) {
                 if (child.name !in IGNORED_DIRS) {
-                    globLocalRecursive(root, child, regex, out, limit)
+                    if (regex.matches(rel) || regex.matches(child.name)) {
+                        out.add("$rel/")
+                    }
+                    if (out.size < limit) {
+                        globLocalRecursive(root, child, regex, out, limit)
+                    }
                 }
             } else {
-                val rel = runCatching { child.relativeTo(root).path.replace('\\', '/') }.getOrDefault(child.name)
                 if (regex.matches(rel) || regex.matches(child.name)) {
                     out.add(rel)
                 }
@@ -2074,6 +2503,36 @@ object WorkspaceTools {
                         success = true
                     )
                 }
+                "github_create_repo" -> {
+                    val repoName = str("name").trim()
+                    val desc = str("description")
+                    val isPriv = bool("private", false)
+                    val autoInit = bool("auto_init", true)
+                    val created = GitHubClient.createRepository(token, repoName, desc, isPriv, autoInit)
+                    ToolExecutionResult(
+                        feedKind = FeedKind.FILE,
+                        summaryTitle = "GitHub Repo তৈরি: ${created.fullName}",
+                        outputForModel = "Created repository ${created.fullName} (private=${created.isPrivate}, default_branch=${created.defaultBranch})\nURL: ${created.htmlUrl}",
+                        success = true
+                    )
+                }
+                "github_edit_file" -> {
+                    val (owner, repo) = resolveRepo(str("repo"))
+                        ?: return ToolExecutionResult(FeedKind.FILE, "GitHub repo সিলেক্ট নেই", "Error: No GitHub repository selected.", false)
+                    val path = str("path").trim('/')
+                    val oldStr = str("old_string")
+                    val newStr = str("new_string")
+                    val commitMessage = str("commit_message").ifBlank { "Edit $path via Ayan Agent" }
+                    val branch = str("branch").ifBlank { selectedBranch }
+                    val replaceAll = bool("replace_all", false)
+                    val msg = GitHubClient.editRepoFile(token, owner, repo, path, oldStr, newStr, commitMessage, branch, replaceAll)
+                    ToolExecutionResult(
+                        feedKind = FeedKind.FILE,
+                        summaryTitle = "GitHub Edited: $path",
+                        outputForModel = "$msg\n\n${buildUnifiedSnippetDiff(oldStr, newStr)}",
+                        success = true
+                    )
+                }
                 "github_issues_prs" -> {
                     val (owner, repo) = resolveRepo(str("repo"))
                         ?: return ToolExecutionResult(FeedKind.FILE, "GitHub repo সিলেক্ট নেই", "Error: No GitHub repository selected.", false)
@@ -2102,6 +2561,44 @@ object WorkspaceTools {
                                 feedKind = FeedKind.FILE,
                                 summaryTitle = "GitHub PR #${created.number} তৈরি",
                                 outputForModel = "Created Pull Request #${created.number}: ${created.title}\nURL: ${created.htmlUrl}",
+                                success = true
+                            )
+                        }
+                        "comment" -> {
+                            val num = int("number", 0)
+                            val msg = GitHubClient.addIssueOrPrComment(token, owner, repo, num, str("body"))
+                            ToolExecutionResult(
+                                feedKind = FeedKind.FILE,
+                                summaryTitle = "GitHub Comment #$num",
+                                outputForModel = msg,
+                                success = true
+                            )
+                        }
+                        "merge_pr" -> {
+                            val num = int("number", 0)
+                            val msg = GitHubClient.mergePullRequest(
+                                token = token,
+                                owner = owner,
+                                repo = repo,
+                                pullNumber = num,
+                                commitTitle = str("title"),
+                                mergeMethod = str("merge_method", "merge")
+                            )
+                            ToolExecutionResult(
+                                feedKind = FeedKind.FILE,
+                                summaryTitle = "GitHub PR #$num Merged",
+                                outputForModel = msg,
+                                success = true
+                            )
+                        }
+                        "close", "reopen" -> {
+                            val num = int("number", 0)
+                            val newState = if (action == "close") "closed" else "open"
+                            val msg = GitHubClient.updateIssueOrPrState(token, owner, repo, num, newState)
+                            ToolExecutionResult(
+                                feedKind = FeedKind.FILE,
+                                summaryTitle = "GitHub #$num -> $newState",
+                                outputForModel = msg,
                                 success = true
                             )
                         }
@@ -2221,8 +2718,11 @@ object WorkspaceTools {
         "list_files", "glob_files", "read_file", "search_files",
         "edit_file", "write_file", "create_folder", "delete_file",
         "read_skill", "todo_write", "ask_user", "run_command",
-        "github_list_repos", "github_list_files", "github_read_file", "github_search_code",
-        "github_write_file", "github_delete_file", "github_list_commits_branches",
+        "web_search", "web_fetch", "list_backups", "restore_backup",
+        "browser_navigate", "browser_read_page", "browser_click",
+        "browser_type", "browser_scroll", "browser_eval_js", "browser_devtools",
+        "github_list_repos", "github_create_repo", "github_list_files", "github_read_file", "github_search_code",
+        "github_write_file", "github_edit_file", "github_delete_file", "github_list_commits_branches",
         "github_create_branch", "github_issues_prs"
     )
 
@@ -2324,13 +2824,34 @@ object WorkspaceTools {
     // ── Safe path helpers ────────────────────────────────────────────────────
 
     internal fun resolveSafeLocal(root: File, relPath: String): File? {
-        val clean = relPath.trim().removePrefix("/")
+        val clean = relPath.trim().replace('\\', '/').removePrefix("/")
         val rootCanonical = runCatching { root.canonicalFile }.getOrNull() ?: return null
-        val candidate = if (clean.isEmpty() || clean == ".") rootCanonical else File(rootCanonical, clean)
-        val candCanonical = runCatching { candidate.canonicalFile }.getOrNull() ?: return null
         val rootPrefix = rootCanonical.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
-        return if (candCanonical.path == rootCanonical.path || candCanonical.path.startsWith(rootPrefix)) {
-            candCanonical
+        if (clean.isEmpty() || clean == ".") return rootCanonical
+
+        val exactCandidate = File(rootCanonical, clean)
+        val exactCanonical = runCatching { exactCandidate.canonicalFile }.getOrNull() ?: return null
+        val exactWithinRoot = exactCanonical.path == rootCanonical.path || exactCanonical.path.startsWith(rootPrefix)
+        if (!exactWithinRoot) return null
+        if (exactCanonical.exists()) return exactCanonical
+
+        // Case-insensitive segment resolution fallback so mixed-case queries/folders match on case-sensitive ext4
+        val segments = clean.split('/').filter { it.isNotBlank() && it != "." }
+        if (segments.any { it == ".." }) return exactCanonical
+        var cur = rootCanonical
+        for (seg in segments) {
+            val direct = File(cur, seg)
+            cur = if (direct.exists()) {
+                direct
+            } else {
+                val matched = runCatching { cur.listFiles() }.getOrNull()
+                    ?.firstOrNull { it.name.equals(seg, ignoreCase = true) }
+                matched ?: File(cur, seg)
+            }
+        }
+        val resolvedCanonical = runCatching { cur.canonicalFile }.getOrNull() ?: return null
+        return if (resolvedCanonical.path == rootCanonical.path || resolvedCanonical.path.startsWith(rootPrefix)) {
+            resolvedCanonical
         } else {
             null
         }

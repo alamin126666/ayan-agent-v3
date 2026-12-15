@@ -33,8 +33,6 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Lock
@@ -67,7 +65,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,13 +80,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.ayan.agent.data.SettingsStore
 import com.ayan.agent.data.github.GitHubConnectStage
 import com.ayan.agent.data.github.GitHubConnector
 import com.ayan.agent.data.github.GitHubRepo
 import com.ayan.agent.ui.theme.JetBrainsMonoFontFamily
 import com.ayan.agent.ui.theme.SuccessGreen
-import kotlinx.coroutines.launch
 
 enum class GitHubConnectTab {
     AUTHORIZE,
@@ -111,22 +106,11 @@ fun GitHubConnectDialog(
     initialTab: GitHubConnectTab = GitHubConnectTab.AUTHORIZE
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val store = remember(context) { SettingsStore(context.applicationContext) }
-    val savedClientId by store.githubOauthClientId.collectAsState(initial = "")
-    val savedClientSecret by store.githubOauthClientSecret.collectAsState(initial = "")
     val connectorStage by GitHubConnector.stage.collectAsState()
 
     var selectedTab by remember(initialTab) { mutableStateOf(initialTab) }
     var tokenInput by remember { mutableStateOf("") }
     var showToken by remember { mutableStateOf(false) }
-    var showOauthSetup by remember { mutableStateOf(false) }
-    var showSecret by remember { mutableStateOf(false) }
-    var clientIdDraft by remember(savedClientId) { mutableStateOf(savedClientId) }
-    var clientSecretDraft by remember(savedClientSecret) { mutableStateOf(savedClientSecret) }
-
-    val effectiveClientId = savedClientId.ifBlank { GitHubConnector.buildConfigOauthClientId() }
-    val hasConfiguredOAuth = effectiveClientId.isNotBlank()
 
     val effectiveBusy = busy ||
         connectorStage is GitHubConnectStage.RequestingCode ||
@@ -140,10 +124,6 @@ fun GitHubConnectDialog(
 
     LaunchedEffect(connectorStage) {
         when (connectorStage) {
-            is GitHubConnectStage.NeedsOAuthSetup -> {
-                selectedTab = GitHubConnectTab.AUTHORIZE
-                showOauthSetup = true
-            }
             is GitHubConnectStage.WaitingBrowserToken -> {
                 selectedTab = GitHubConnectTab.TOKEN
             }
@@ -372,7 +352,7 @@ fun GitHubConnectDialog(
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "Render / Railway স্টাইল GitHub OAuth",
+                                            text = "Ayan Agent Github Auth",
                                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
                                         )
                                         Text(
@@ -509,200 +489,24 @@ fun GitHubConnectDialog(
                                     }
 
                                     else -> {
-                                        if (hasConfiguredOAuth) {
-                                            Button(
-                                                onClick = {
-                                                    GitHubConnector.startDirectAuthorize(
-                                                        context = context,
-                                                        oauthClientIdOverride = clientIdDraft.trim().takeIf { it.isNotBlank() },
-                                                        oauthClientSecretOverride = clientSecretDraft.trim().takeIf { it.isNotBlank() }
-                                                    )
-                                                },
-                                                enabled = !effectiveBusy,
-                                                shape = RoundedCornerShape(12.dp),
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .heightIn(min = 48.dp)
-                                                    .testTag("github_direct_authorize_button")
-                                            ) {
-                                                Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                Text("GitHub Authorize ও কানেক্ট", fontWeight = FontWeight.Bold)
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if (connectorStage is GitHubConnectStage.NeedsOAuthSetup || !hasConfiguredOAuth) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.surface,
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("github_oauth_setup_card")
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        Button(
+                                            onClick = {
+                                                GitHubConnector.startDirectAuthorize(
+                                                    context = context,
+                                                    oauthClientIdOverride = null,
+                                                    oauthClientSecretOverride = null
+                                                )
+                                            },
+                                            enabled = !effectiveBusy,
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
+                                                .testTag("github_direct_authorize_button")
                                         ) {
-                                            Text(
-                                                text = "একবার OAuth App যুক্ত করুন (টোকেন জেনারেট ছাড়া সরাসরি Authorize-এর জন্য)",
-                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                            Text(
-                                                text = "১) 'OAuth App তৈরি' চাপুন — Callback URL আগে থেকেই ayanagent://github-callback সেট থাকবে।\n২) Client ID পেস্ট করুন। ইনস্ট্যান্ট রিডাইরেক্ট চাইলে Client Secret-ও দিন (অথবা শুধু Device Flow অন করুন)।",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                            OutlinedTextField(
-                                                value = clientIdDraft,
-                                                onValueChange = { clientIdDraft = it },
-                                                label = { Text("GitHub OAuth Client ID *") },
-                                                placeholder = { Text("Ov23li...") },
-                                                singleLine = true,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .testTag("github_oauth_client_id_input")
-                                            )
-                                            OutlinedTextField(
-                                                value = clientSecretDraft,
-                                                onValueChange = { clientSecretDraft = it },
-                                                label = { Text("Client Secret (ঐচ্ছিক — Render/Railway Redirect-এর জন্য)") },
-                                                placeholder = { Text("ফাঁকা রাখলে Device Flow চলবে") },
-                                                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
-                                                trailingIcon = {
-                                                    IconButton(onClick = { showSecret = !showSecret }) {
-                                                        Icon(
-                                                            imageVector = if (showSecret) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                                            contentDescription = if (showSecret) "Hide secret" else "Show secret"
-                                                        )
-                                                    }
-                                                },
-                                                singleLine = true,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .testTag("github_oauth_client_secret_input")
-                                            )
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                OutlinedButton(
-                                                    onClick = {
-                                                        GitHubConnector.openUrlInChrome(
-                                                            context,
-                                                            GitHubConnector.GITHUB_CREATE_OAUTH_APP_URL
-                                                        )
-                                                    },
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .heightIn(min = 48.dp)
-                                                ) {
-                                                    Text("OAuth App তৈরি", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                }
-                                                Button(
-                                                    onClick = {
-                                                        val id = clientIdDraft.trim()
-                                                        val sec = clientSecretDraft.trim()
-                                                        if (id.isBlank()) {
-                                                            Toast.makeText(context, "আগে GitHub OAuth Client ID দিন", Toast.LENGTH_SHORT).show()
-                                                        } else {
-                                                            GitHubConnector.startDirectAuthorize(
-                                                                context = context,
-                                                                oauthClientIdOverride = id,
-                                                                oauthClientSecretOverride = sec.ifBlank { null }
-                                                            )
-                                                        }
-                                                    },
-                                                    enabled = clientIdDraft.trim().isNotEmpty(),
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .heightIn(min = 48.dp)
-                                                        .testTag("github_oauth_save_and_authorize_button")
-                                                ) {
-                                                    Text("Save ও Authorize", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable { showOauthSetup = !showOauthSetup }
-                                            .padding(vertical = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Text(
-                                            text = "OAuth Client ID সেট করা আছে ✓ (পরিবর্তন করতে ট্যাপ করুন)",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = SuccessGreen
-                                        )
-                                        Icon(
-                                            imageVector = if (showOauthSetup) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                            contentDescription = "Toggle OAuth Client ID setup",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    if (showOauthSetup) {
-                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            OutlinedTextField(
-                                                value = clientIdDraft,
-                                                onValueChange = { clientIdDraft = it },
-                                                label = { Text("GitHub OAuth Client ID") },
-                                                placeholder = { Text("Ov23li...") },
-                                                singleLine = true,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .testTag("github_oauth_client_id_input")
-                                            )
-                                            OutlinedTextField(
-                                                value = clientSecretDraft,
-                                                onValueChange = { clientSecretDraft = it },
-                                                label = { Text("Client Secret (ঐচ্ছিক)") },
-                                                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
-                                                trailingIcon = {
-                                                    IconButton(onClick = { showSecret = !showSecret }) {
-                                                        Icon(
-                                                            imageVector = if (showSecret) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                                            contentDescription = if (showSecret) "Hide secret" else "Show secret"
-                                                        )
-                                                    }
-                                                },
-                                                singleLine = true,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .testTag("github_oauth_client_secret_input")
-                                            )
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                OutlinedButton(
-                                                    onClick = {
-                                                        GitHubConnector.openUrlInChrome(
-                                                            context,
-                                                            GitHubConnector.GITHUB_CREATE_OAUTH_APP_URL
-                                                        )
-                                                    },
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .heightIn(min = 48.dp)
-                                                ) {
-                                                    Text("OAuth App তৈরি", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                }
-                                                Button(
-                                                    onClick = {
-                                                        scope.launch {
-                                                            store.setGitHubOauthClientId(clientIdDraft.trim())
-                                                            store.setGitHubOauthClientSecret(clientSecretDraft.trim())
-                                                            Toast.makeText(context, "OAuth সেটিংস সেভ হয়েছে", Toast.LENGTH_SHORT).show()
-                                                            showOauthSetup = false
-                                                        }
-                                                    },
-                                                    modifier = Modifier.heightIn(min = 48.dp)
-                                                ) {
-                                                    Text("Save")
-                                                }
-                                            }
+                                            Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text("GitHub Authorize ও কানেক্ট", fontWeight = FontWeight.Bold)
                                         }
                                     }
                                 }
