@@ -358,4 +358,41 @@ class GitHubAndSkillsTest {
         }
         GitHubConnector.resetStage()
     }
+
+    @Test
+    fun hermesAndOpenCodeSkillsSupportMultiSkillBatchReading() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val catalog = ClaudeCodeSkills.ensureCatalogLoaded(app)
+        assertTrue(catalog.any { it.source == "NousResearch/hermes-agent" })
+        assertTrue(catalog.any { it.source == "anomalyco/opencode" })
+        assertTrue(catalog.any { it.id == "hermes-agent" })
+        assertTrue(catalog.any { it.id == "opencode-plan-build-workflow" })
+
+        assertFalse(WorkspaceTools.requiresApproval("read_skills", "{}"))
+        assertTrue(WorkspaceTools.noWorkspaceToolSpecs.any { it.name == "read_skills" })
+        assertTrue(WorkspaceTools.fullAgentToolSpecs.any { it.name == "read_skills" })
+
+        val batchRes = WorkspaceTools.executeTool(
+            context = app,
+            folderPath = null,
+            folderUri = null,
+            toolName = "read_skills",
+            argumentsJson = """{"skill_names":["hermes-agent","opencode-plan-build-workflow","hermes-simplify-code","opencode-unit-tests"]}"""
+        )
+        assertTrue("Batch read_skills failed: ${batchRes.outputForModel}", batchRes.success)
+        assertTrue(batchRes.outputForModel.contains("Batch Loaded 4 Skills"))
+        assertTrue(batchRes.outputForModel.contains("Hermes Agent"))
+        assertTrue(batchRes.outputForModel.contains("OpenCode Plan -> Build Workflow"))
+        assertTrue(batchRes.outputForModel.contains("Evaluation Rule:"))
+
+        val inlineBatchRes = WorkspaceTools.executeTool(
+            context = app,
+            folderPath = null,
+            folderUri = null,
+            toolName = "read_skill",
+            argumentsJson = """{"skill_name":"hermes-dogfood, opencode-patch-precision"}"""
+        )
+        assertTrue(inlineBatchRes.success)
+        assertTrue(inlineBatchRes.outputForModel.contains("Batch Loaded 2 Skills"))
+    }
 }

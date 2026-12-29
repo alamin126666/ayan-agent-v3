@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,6 +40,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.automirrored.filled.FactCheck
@@ -47,6 +49,7 @@ import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Inventory2
@@ -78,6 +81,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -1117,48 +1121,28 @@ fun StreamingFastMessageContent(
     thinkingText: String,
     stepLabel: String,
     textColor: Color,
+    activeToolName: String = "",
+    liveToolTarget: String = "",
+    liveCodePreview: String = "",
+    isWritingCode: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val shimmerBrush = rememberShimmerBrush()
+    val hasLiveTool = activeToolName.isNotBlank() || liveCodePreview.isNotBlank()
+    val isThinkingActive = answerText.isBlank() && !hasLiveTool
+
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         if (thinkingText.isNotBlank()) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(shimmerBrush)
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        ThinkingWaveDots()
-                        Text(
-                            text = "চিন্তাভাবনা চলছে…",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    Text(
-                        text = if (thinkingText.length > 600) "…" + thinkingText.takeLast(600) else thinkingText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 8,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
-                    )
-                }
-            }
+            AgentThinkingShellCard(
+                thinkingText = thinkingText,
+                isStreaming = true,
+                isThinkingActive = isThinkingActive,
+                initiallyExpanded = isThinkingActive,
+                keyHint = "live_streaming_thinking"
+            )
         }
 
         if (answerText.isNotBlank()) {
@@ -1167,14 +1151,26 @@ fun StreamingFastMessageContent(
                 style = MaterialTheme.typography.bodyMedium,
                 color = textColor
             )
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.35f)
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(shimmerBrush)
+            if (!hasLiveTool) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.35f)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(shimmerBrush)
+                )
+            }
+        }
+
+        if (hasLiveTool) {
+            LiveCodeTypingCard(
+                toolName = activeToolName,
+                actionLabel = stepLabel.ifBlank { "কোড লিখছে…" },
+                targetPath = liveToolTarget,
+                codeText = liveCodePreview,
+                isWritingCode = isWritingCode
             )
-        } else if (thinkingText.isBlank()) {
+        } else if (answerText.isBlank() && thinkingText.isBlank()) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1193,6 +1189,170 @@ fun StreamingFastMessageContent(
                 }
                 ShimmerSkeletonPlaceholder()
             }
+        }
+    }
+}
+
+@Composable
+private fun LiveCodeTypingCard(
+    toolName: String,
+    actionLabel: String,
+    targetPath: String,
+    codeText: String,
+    isWritingCode: Boolean
+) {
+    val isDark = LocalAppDarkTheme.current
+    val shimmerBrush = rememberShimmerBrush()
+    val infinite = rememberInfiniteTransition(label = "live_code_typing")
+    val pulseAlpha by infinite.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 620, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulse_dot"
+    )
+    val cursorAlpha by infinite.animateFloat(
+        initialValue = 0.15f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 480, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "typing_cursor"
+    )
+
+    val codeBg = if (isDark) Color(0xFF0E1525) else Color(0xFF111827)
+    val codeFg = Color(0xFFE2E8F0)
+    val borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+    val scrollState = rememberScrollState()
+
+    LaunchedEffect(codeText.length) {
+        if (codeText.isNotEmpty()) {
+            scrollState.scrollTo(scrollState.maxValue)
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("chat_live_code_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .graphicsLayer { alpha = pulseAlpha }
+                        .background(Color(0xFF22C55E))
+                )
+                Icon(
+                    imageVector = Icons.Default.Code,
+                    contentDescription = "Writing code",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = actionLabel,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (targetPath.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                        modifier = Modifier.weight(1f, fill = false)
+                    ) {
+                        Text(
+                            text = targetPath.substringAfterLast('/'),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            if (targetPath.contains('/')) {
+                Text(
+                    text = targetPath,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (codeText.isNotBlank() || isWritingCode) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = codeBg,
+                    border = BorderStroke(1.dp, Color(0xFF253248)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp, max = 240.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(scrollState)
+                            .padding(10.dp)
+                    ) {
+                        val displayCode = if (codeText.isNotBlank()) {
+                            codeText.takeLast(3500)
+                        } else {
+                            "// $toolName প্রস্তুত হচ্ছে…"
+                        }
+                        val annotated = buildAnnotatedString {
+                            append(displayCode)
+                            pushStyle(
+                                SpanStyle(
+                                    color = Color(0xFF38BDF8).copy(alpha = cursorAlpha),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            )
+                            append(" ▍")
+                            pop()
+                        }
+                        Text(
+                            text = annotated,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.5.sp,
+                            color = codeFg
+                        )
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(shimmerBrush)
+            )
         }
     }
 }

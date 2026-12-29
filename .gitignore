@@ -23,3 +23,6 @@ terminal-view/build/
 app/build/
 apk_download/*
 !apk_download/ayan-agent-release.apk
+public/assets/aistudio/
+public/*.apk
+

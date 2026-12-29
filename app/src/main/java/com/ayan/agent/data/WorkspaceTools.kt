@@ -189,15 +189,36 @@ object WorkspaceTools {
         ),
         AgentToolSpec(
             name = "read_skill",
-            description = "Load full Claude Code or anthropics/skills SKILL.md (or companion reference file like FORMS.md, python/SKILL.md) before executing specialized work.",
+            description = "Load one or multiple full SKILL.md docs (Built-in, Anthropics, Hermes AI Agent, OpenCode, or GitHub skills) or a companion reference file before executing specialized work.",
             parametersJsonSchema = """
                 {
                   "type": "object",
                   "properties": {
-                    "skill_name": { "type": "string", "description": "Skill ID or name (e.g. systematic-debugging, pdf, docx, xlsx, pptx, claude-api, mcp-builder, frontend-design)." },
+                    "skill_name": { "type": "string", "description": "Single skill ID/name or comma-separated IDs (e.g. hermes-agent, opencode-plan-build-workflow, systematic-debugging)." },
+                    "skill_names": {
+                      "type": "array",
+                      "description": "Optional list of multiple skill IDs to batch-read together in one call.",
+                      "items": { "type": "string" }
+                    },
                     "reference_file": { "type": "string", "description": "Optional companion file inside the skill directory (e.g. FORMS.md, REFERENCE.md, python/SKILL.md)." }
+                  }
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "read_skills",
+            description = "Batch-read MULTIPLE candidate SKILL.md guides in a single call so you can compare all of them and apply ONLY the skill(s) genuinely required for the user's task.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "skill_names": {
+                      "type": "array",
+                      "description": "List of 2 to 8 candidate skill IDs to read together (e.g. [\"hermes-codebase-inspection\", \"opencode-plan-build-workflow\", \"systematic-debugging\", \"hermes-simplify-code\"]).",
+                      "items": { "type": "string" }
+                    }
                   },
-                  "required": ["skill_name"]
+                  "required": ["skill_names"]
                 }
             """.trimIndent()
         ),
@@ -315,14 +336,52 @@ object WorkspaceTools {
         ),
         AgentToolSpec(
             name = "run_command",
-            description = "Execute a shell command inside the active project directory or in-app Termux shell (e.g. mkdir, ls, python3, node, php, gradle, syntax checks).",
+            description = "Execute a shell command inside the active project directory or in-app Termux shell (e.g. mkdir, ls, python3, node, php, gradle, syntax checks). Set background=true for dev servers or long-running processes so you can keep thinking and running other commands.",
             parametersJsonSchema = """
                 {
                   "type": "object",
                   "properties": {
-                    "command": { "type": "string", "description": "Shell command to execute inside the workspace or device shell." }
+                    "command": { "type": "string", "description": "Shell command to execute inside the workspace or device shell." },
+                    "background": { "type": "boolean", "description": "Set true to launch in background and return a job_id immediately while keeping the command running." }
                   },
                   "required": ["command"]
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "list_background_commands",
+            description = "List all background shell commands started during this session with their job_id, running status, exit code, and line count.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {}
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "read_background_command",
+            description = "Read recent stdout/stderr output lines from a background command job_id.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "job_id": { "type": "string", "description": "Background job ID (e.g. bg_1)." },
+                    "tail_lines": { "type": "integer", "description": "Number of recent lines to return (default 80)." }
+                  },
+                  "required": ["job_id"]
+                }
+            """.trimIndent()
+        ),
+        AgentToolSpec(
+            name = "stop_background_command",
+            description = "Stop a running background shell command by job_id.",
+            parametersJsonSchema = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "job_id": { "type": "string", "description": "Background job ID to terminate (e.g. bg_1)." }
+                  },
+                  "required": ["job_id"]
                 }
             """.trimIndent()
         )
@@ -422,15 +481,19 @@ object WorkspaceTools {
         )
     )
 
-    val runCommandToolSpec: AgentToolSpec = agentToolSpecs.last()
+    val runCommandToolSpec: AgentToolSpec = agentToolSpecs.first { it.name == "run_command" }
 
     val noWorkspaceToolSpecs: List<AgentToolSpec> = listOf(
         agentToolSpecs.first { it.name == "read_skill" },
+        agentToolSpecs.first { it.name == "read_skills" },
         agentToolSpecs.first { it.name == "todo_write" },
         agentToolSpecs.first { it.name == "ask_user" },
         agentToolSpecs.first { it.name == "web_search" },
         agentToolSpecs.first { it.name == "web_fetch" },
-        runCommandToolSpec
+        runCommandToolSpec,
+        agentToolSpecs.first { it.name == "list_background_commands" },
+        agentToolSpecs.first { it.name == "read_background_command" },
+        agentToolSpecs.first { it.name == "stop_background_command" }
     ) + browserToolSpecs
 
     val fullAgentToolSpecs: List<AgentToolSpec>
@@ -1170,7 +1233,7 @@ object WorkspaceTools {
         }
         ClaudeCodeSkills.ensureCatalogLoaded(context)
         val allSkills = ClaudeCodeSkills.allAvailableSkills(claudeCtx.workspaceSkills, context)
-        val matchedSkills = ClaudeCodeSkills.matchSkillsForPrompt(latestUserPrompt, allSkills, maxMatched = 4)
+        val matchedSkills = ClaudeCodeSkills.matchSkillsForPrompt(latestUserPrompt, allSkills, maxMatched = 8)
 
         sb.appendLine()
         sb.appendLine("=== DEVICE RUNTIME & SHELL ===")
@@ -1184,7 +1247,7 @@ object WorkspaceTools {
         when {
             !status.hasFolderSelected -> {
                 sb.appendLine("No project folder is selected yet. Ask the user to tap the folder pill in the top bar if they want you to inspect/edit project files.")
-                sb.appendLine("However, you CAN still call `run_command`, `web_search`, `web_fetch`, `read_skill`, and `todo_write` directly.")
+                sb.appendLine("However, you CAN still call `run_command`, `web_search`, `web_fetch`, `read_skills`, `read_skill`, and `todo_write` directly.")
             }
             !status.isReadable -> {
                 sb.appendLine("Selected folder: ${status.displayName} (${status.pathOrUri})")
@@ -1192,7 +1255,7 @@ object WorkspaceTools {
                 if (status.needsStoragePermission) {
                     sb.appendLine("Tell the user to tap the 'অনুমতি দিন' button right below the top bar so Ayan Agent can read and edit files in ${status.displayName}.")
                 }
-                sb.appendLine("Note: `run_command`, `web_search`, `web_fetch`, `read_skill`, and `todo_write` are still available, and attached files/screenshots remain visible.")
+                sb.appendLine("Note: `run_command`, `web_search`, `web_fetch`, `read_skills`, `read_skill`, and `todo_write` are still available, and attached files/screenshots remain visible.")
             }
             else -> {
                 sb.appendLine("Active project folder: ${status.displayName} (${status.pathOrUri})")
@@ -1215,7 +1278,8 @@ object WorkspaceTools {
                 sb.appendLine()
                 sb.appendLine("=== AUTONOMOUS CLAUDE CODE TOOLBOX ===")
                 sb.appendLine("You HAVE full live access to inspect, edit, search, glob, create folders/files, delete files, restore backups, search the web, ask clarifying questions, and run shell commands in this folder.")
-                sb.appendLine("Tools: glob_files(pattern, path), search_files(query, path), list_files(path), read_file(path, start_line, end_line), create_folder(path), write_file(path, content), edit_file(path, old_string, new_string, replace_all), delete_file(path), list_backups(path, limit), restore_backup(backup_id, path), web_search(query, max_results), web_fetch(url, max_chars), todo_write(todos), read_skill(skill_name, reference_file), ask_user(question, options, context_note), run_command(command).")
+                sb.appendLine("Tools: glob_files(pattern, path), search_files(query, path), list_files(path), read_file(path, start_line, end_line), create_folder(path), write_file(path, content), edit_file(path, old_string, new_string, replace_all), delete_file(path), list_backups(path, limit), restore_backup(backup_id, path), web_search(query, max_results), web_fetch(url, max_chars), todo_write(todos), read_skills(skill_names), read_skill(skill_name, skill_names, reference_file), ask_user(question, options, context_note), run_command(command, background), list_background_commands(), read_background_command(job_id, tail_lines), stop_background_command(job_id).")
+                sb.appendLine("Parallel & Background Execution: You CAN emit multiple independent tool calls in the same turn (e.g. multiple `read_file`, `write_file`, or `run_command` calls) and they execute concurrently! For dev servers, watchers, or long commands you do not want to wait on, call `run_command(command=..., background=true)` and continue your next thinking/tool steps immediately.")
                 sb.appendLine("Automatic Backups: Every overwrite/edit/delete via `write_file`, `edit_file`, or `delete_file` automatically snapshots the previous file version so you can inspect (`list_backups`) or roll back (`restore_backup`) anytime.")
             }
         }
@@ -1260,15 +1324,25 @@ object WorkspaceTools {
         } ?: ClaudeCodeSkills.buildAllSkillsMemoryDigest(allSkills)
 
         sb.appendLine()
-        sb.appendLine("=== ALL CLAUDE CODE & DESIGN SKILLS (READ ONCE & SAVED IN SESSION MEMORY) ===")
-        sb.appendLine("All built-in Claude Code Engineering, Claude Design System, Document & Workspace skills are loaded in memory:")
+        sb.appendLine("=== ALL CLAUDE CODE, HERMES AI AGENT, OPENCODE & DESIGN SKILLS (MEMORY) ===")
+        sb.appendLine("All Built-in, Anthropics, NousResearch/hermes-agent, anomalyco/opencode & GitHub skills are loaded in memory:")
         sb.appendLine(fullSkillsDigest)
+
+        if (matchedSkills.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("=== MULTI-SKILL CANDIDATE SELECTION (EVALUATE MANY, APPLY ONLY WHAT FITS) ===")
+            sb.appendLine("Top candidate skills matched for this request:")
+            matchedSkills.forEach { sk ->
+                sb.appendLine("  * `${sk.id}` (${sk.name}) [${sk.source}]: ${sk.summary.take(120)}")
+            }
+            sb.appendLine("Mandatory Batch Rule: Do NOT rely on just a single skill blindly. Call `read_skills(skill_names=[...])` to batch-read multiple candidate skills at once (3-6 relevant IDs above + any extra from the catalog), compare their instructions against the user's exact goal, ignore non-matching skills, and apply ONLY the truly useful skill(s).")
+        }
 
         sb.appendLine()
         sb.appendLine("=== AUTONOMOUS EXECUTION LOOP (10-STEP PIPELINE) ===")
         sb.appendLine("Follow this exact 10-step autonomous workflow seamlessly:")
         sb.appendLine("Step 1-2 [Receive Request & Understand Intent]: Coding/Engineering task confirmed.")
-        sb.appendLine("Step 3 [Discover Skills]: Read relevant skills from the Termux/Skill Repository (`~/.ayan_agent/skills/` or `read_skill`) before building or fixing.")
+        sb.appendLine("Step 3 [Discover Skills]: Batch-read multiple candidate skills at once via `read_skills(skill_names=[...])` (or `~/.ayan_agent/skills/`), evaluate all loaded skills critically, and follow ONLY the ones truly applicable to this task.")
         sb.appendLine("Step 4 [Inspect Project]: Explore the project files (`list_files`, `glob_files`, `read_file`, `search_files`) and respect `CLAUDE.md` conventions.")
         sb.appendLine("Step 5 [Refine Prompt & Create Plan]: Internally refine & improve the user's raw prompt into complete, production-grade technical requirements (handling architecture, edge cases, clean UI/UX, and verification). Then organize a concrete step-by-step plan via `todo_write` (max 1 `in_progress` at a time) BEFORE writing code. Only call `ask_user` if genuine product ambiguity exists.")
         sb.appendLine("Step 6 [Execute Plan]: Execute EVERY planned tool step (`create_folder`, `write_file`, `edit_file`, `run_command`) continuously until implementation is complete.")
@@ -1351,7 +1425,10 @@ object WorkspaceTools {
             runCatching { args.get(key)?.takeIf { !it.isJsonNull }?.asBoolean ?: default }.getOrDefault(default)
 
         val cleanTool = toolName.trim()
-        val isGlobalOrGitHubTool = cleanTool in setOf("run_command", "read_skill", "todo_write", "ask_user", "web_search", "web_fetch") ||
+        val isGlobalOrGitHubTool = cleanTool in setOf(
+            "run_command", "list_background_commands", "read_background_command", "stop_background_command",
+            "read_skill", "read_skills", "todo_write", "ask_user", "web_search", "web_fetch"
+        ) ||
             cleanTool.startsWith("github_") ||
             cleanTool.startsWith("browser_")
         if (folderPath.isNullOrBlank() && folderUri.isNullOrBlank() && !isGlobalOrGitHubTool) {
@@ -1406,10 +1483,20 @@ object WorkspaceTools {
                 val rel = strArg("path")
                 execDeleteFile(context, folderPath, folderUri, rel)
             }
-            "read_skill" -> {
-                val skillName = strArg("skill_name")
+            "read_skill", "read_skills" -> {
+                val namesFromArray = runCatching {
+                    args.getAsJsonArray("skill_names")?.mapNotNull { el ->
+                        el.takeIf { it.isJsonPrimitive }?.asString?.trim()?.takeIf { it.isNotEmpty() }
+                    }.orEmpty()
+                }.getOrDefault(emptyList())
+                val skillNameArg = strArg("skill_name")
                 val refFile = strArg("reference_file", "")
-                execReadSkill(context, folderPath, folderUri, skillName, refFile)
+                if (namesFromArray.isNotEmpty() || skillNameArg.contains(',') || cleanTool == "read_skills") {
+                    val requested = (namesFromArray + skillNameArg.split(',').map { it.trim() }.filter { it.isNotEmpty() }).distinct()
+                    execReadSkillsBatch(context, folderPath, folderUri, requested, refFile)
+                } else {
+                    execReadSkill(context, folderPath, folderUri, skillNameArg, refFile)
+                }
             }
             "todo_write" -> {
                 execTodoWrite(args)
@@ -1425,7 +1512,20 @@ object WorkspaceTools {
             }
             "run_command" -> {
                 val cmd = strArg("command")
-                execRunCommand(context, folderPath, cmd, onOutputLine)
+                val bg = boolArg("background", false)
+                execRunCommand(context, folderPath, cmd, bg, onOutputLine)
+            }
+            "list_background_commands" -> {
+                execListBackgroundCommands()
+            }
+            "read_background_command" -> {
+                val jobId = strArg("job_id")
+                val tailLines = intArg("tail_lines", 80)
+                execReadBackgroundCommand(jobId, tailLines)
+            }
+            "stop_background_command" -> {
+                val jobId = strArg("job_id")
+                execStopBackgroundCommand(jobId)
             }
             "browser_navigate" -> {
                 val url = strArg("url")
@@ -1945,6 +2045,7 @@ object WorkspaceTools {
         context: Context,
         folderPath: String?,
         command: String,
+        background: Boolean = false,
         onOutputLine: (String) -> Unit = {}
     ): ToolExecutionResult {
         if (command.isBlank()) {
@@ -1955,6 +2056,40 @@ object WorkspaceTools {
                 (!(folderPath.startsWith("/storage/") || folderPath.startsWith("/sdcard")) || hasStorageReadAccess(context))
         }
         val workDir = localProjectDir ?: TermuxBootstrap.homeDir(context.filesDir).apply { mkdirs() }
+
+        if (background) {
+            return runCatching {
+                val info = BackgroundShellRegistry.startBackground(context, command, workDir)
+                val preview = BackgroundShellRegistry.readJob(info.id, tailLines = 30)?.output.orEmpty()
+                preview.lineSequence().filter { it.isNotBlank() }.forEach { onOutputLine(it) }
+                val statusLabel = if (info.running) "RUNNING" else "EXITED (${info.exitCode ?: -1})"
+                val text = buildString {
+                    appendLine("Background job started: ${info.id}")
+                    appendLine("Command: $command")
+                    appendLine("Status: $statusLabel")
+                    if (preview.isNotBlank()) {
+                        appendLine("Initial output:")
+                        appendLine(preview)
+                    } else {
+                        appendLine("Process is running in background. Use `read_background_command(job_id=\"${info.id}\")` to inspect output or `stop_background_command(job_id=\"${info.id}\")` to stop it.")
+                    }
+                }.trim()
+                ToolExecutionResult(
+                    feedKind = FeedKind.COMMAND,
+                    summaryTitle = "BG [${info.id}] $ $command ($statusLabel)",
+                    outputForModel = text,
+                    success = true
+                )
+            }.getOrElse { e ->
+                ToolExecutionResult(
+                    feedKind = FeedKind.COMMAND,
+                    summaryTitle = "Background start failed",
+                    outputForModel = "Error starting background command: ${e.message}",
+                    success = false
+                )
+            }
+        }
+
         val output = StringBuilder()
         var lineCount = 0
         val exitCode = AgentShell.run(context, command, workDir) { line ->
@@ -1973,6 +2108,68 @@ object WorkspaceTools {
             summaryTitle = "$ $command (exit $exitCode)",
             outputForModel = text,
             success = exitCode == 0
+        )
+    }
+
+    private fun execListBackgroundCommands(): ToolExecutionResult {
+        val jobs = BackgroundShellRegistry.listJobs()
+        if (jobs.isEmpty()) {
+            return ToolExecutionResult(
+                feedKind = FeedKind.COMMAND,
+                summaryTitle = "Background jobs: none",
+                outputForModel = "No background commands have been started in this session.",
+                success = true
+            )
+        }
+        val body = buildString {
+            appendLine("Background commands (${jobs.size}):")
+            jobs.forEach { j ->
+                val st = if (j.running) "RUNNING" else "EXITED(${j.exitCode ?: -1})"
+                appendLine("- ${j.id} [$st] (${j.lineCount} lines): ${j.command}")
+            }
+        }.trim()
+        return ToolExecutionResult(
+            feedKind = FeedKind.COMMAND,
+            summaryTitle = "Background jobs (${jobs.count { it.running }} running / ${jobs.size} total)",
+            outputForModel = body,
+            success = true
+        )
+    }
+
+    private fun execReadBackgroundCommand(jobId: String, tailLines: Int): ToolExecutionResult {
+        if (jobId.isBlank()) {
+            return ToolExecutionResult(FeedKind.COMMAND, "Missing job_id", "Error: 'job_id' is required.", false)
+        }
+        val res = BackgroundShellRegistry.readJob(jobId, tailLines)
+            ?: return ToolExecutionResult(
+                feedKind = FeedKind.COMMAND,
+                summaryTitle = "Unknown job: $jobId",
+                outputForModel = "Error: No background command found with job_id '$jobId'.",
+                success = false
+            )
+        val st = if (res.info.running) "RUNNING" else "EXITED (${res.info.exitCode ?: -1})"
+        val body = buildString {
+            appendLine("Job ${res.info.id} [$st] — ${res.info.command}")
+            appendLine(if (res.output.isNotBlank()) res.output else "(no output captured yet)")
+        }.trim()
+        return ToolExecutionResult(
+            feedKind = FeedKind.COMMAND,
+            summaryTitle = "Read [${res.info.id}] ($st)",
+            outputForModel = body,
+            success = true
+        )
+    }
+
+    private fun execStopBackgroundCommand(jobId: String): ToolExecutionResult {
+        if (jobId.isBlank()) {
+            return ToolExecutionResult(FeedKind.COMMAND, "Missing job_id", "Error: 'job_id' is required.", false)
+        }
+        val stopped = BackgroundShellRegistry.stopJob(jobId)
+        return ToolExecutionResult(
+            feedKind = FeedKind.COMMAND,
+            summaryTitle = if (stopped) "Stopped [$jobId]" else "Stop failed [$jobId]",
+            outputForModel = if (stopped) "Background job '$jobId' was stopped." else "No running job found for '$jobId'.",
+            success = stopped
         )
     }
 
@@ -2281,6 +2478,90 @@ object WorkspaceTools {
                 appendLine()
                 append(truncatedBody)
             },
+            success = true
+        )
+    }
+
+    private fun execReadSkillsBatch(
+        context: Context,
+        folderPath: String?,
+        folderUri: String?,
+        skillNames: List<String>,
+        referenceFile: String = ""
+    ): ToolExecutionResult {
+        val requested = skillNames.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(10)
+        if (requested.isEmpty()) {
+            return ToolExecutionResult(
+                feedKind = FeedKind.FILE,
+                summaryTitle = "read_skills: no skill names provided",
+                outputForModel = "Error: Provide 1 or more skill IDs in `skill_names` array.",
+                success = false
+            )
+        }
+        if (requested.size == 1) {
+            return execReadSkill(context, folderPath, folderUri, requested.first(), referenceFile)
+        }
+        ClaudeCodeSkills.ensureCatalogLoaded(context)
+        val wsCtx = ClaudeCodeSkills.loadWorkspaceContext(context, folderPath, folderUri)
+        val found = mutableListOf<Pair<ClaudeSkill, String>>()
+        val missing = mutableListOf<String>()
+        val perSkillBudget = (26_000 / requested.size).coerceIn(3_200, 12_000)
+
+        for (rawName in requested) {
+            val skill = ClaudeCodeSkills.findSkillByName(rawName, wsCtx.workspaceSkills)
+            if (skill == null) {
+                missing.add(rawName)
+                continue
+            }
+            if (found.any { it.first.id.equals(skill.id, ignoreCase = true) }) continue
+            val bundledFull = ClaudeCodeSkills.loadBundledSkillMarkdown(context, skill.id, "SKILL.md")
+            val bodyText = bundledFull ?: skill.instructions
+            val extraFiles = ClaudeCodeSkills.listBundledSkillExtraFiles(context, skill.id, maxFiles = 12)
+            val sliced = if (bodyText.length > perSkillBudget) {
+                bodyText.take(perSkillBudget) + "\n... (truncated at $perSkillBudget chars; call `read_skill(\"${skill.id}\")` for full text)"
+            } else {
+                bodyText
+            }
+            val block = buildString {
+                appendLine("## [${found.size + 1}] Skill: ${skill.name} (`${skill.id}`)")
+                appendLine("Category: ${skill.category} | Source: ${skill.source}")
+                appendLine("Summary: ${skill.summary}")
+                if (extraFiles.isNotEmpty()) {
+                    appendLine("Companion files: ${extraFiles.joinToString(", ")}")
+                }
+                appendLine()
+                append(sliced)
+            }
+            found.add(skill to block)
+        }
+
+        if (found.isEmpty()) {
+            val sampleIds = ClaudeCodeSkills.allAvailableSkills(wsCtx.workspaceSkills, context)
+                .take(40).joinToString(", ") { it.id }
+            return ToolExecutionResult(
+                feedKind = FeedKind.FILE,
+                summaryTitle = "Skills not found (${missing.size})",
+                outputForModel = "None of the requested skills were found: ${missing.joinToString(", ")}. Sample available IDs: $sampleIds",
+                success = false
+            )
+        }
+
+        val out = buildString {
+            appendLine("# Batch Loaded ${found.size} Skills (${found.joinToString(", ") { it.first.id }})")
+            appendLine("Evaluation Rule: Compare all ${found.size} loaded skills below against the user's actual request. Discard skills that do not apply, and execute ONLY the genuinely relevant skill workflow(s).")
+            if (missing.isNotEmpty()) {
+                appendLine("Not found: ${missing.joinToString(", ")}")
+            }
+            appendLine()
+            found.forEachIndexed { idx, (_, block) ->
+                if (idx > 0) appendLine("\n---\n")
+                append(block)
+            }
+        }
+        return ToolExecutionResult(
+            feedKind = FeedKind.FILE,
+            summaryTitle = "Batch loaded ${found.size} skills",
+            outputForModel = out,
             success = true
         )
     }
@@ -2717,7 +2998,8 @@ object WorkspaceTools {
     private val KNOWN_TOOL_NAMES = setOf(
         "list_files", "glob_files", "read_file", "search_files",
         "edit_file", "write_file", "create_folder", "delete_file",
-        "read_skill", "todo_write", "ask_user", "run_command",
+        "read_skill", "read_skills", "todo_write", "ask_user",
+        "run_command", "list_background_commands", "read_background_command", "stop_background_command",
         "web_search", "web_fetch", "list_backups", "restore_backup",
         "browser_navigate", "browser_read_page", "browser_click",
         "browser_type", "browser_scroll", "browser_eval_js", "browser_devtools",

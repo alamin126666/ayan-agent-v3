@@ -1,24 +1,24 @@
 package com.ayan.agent.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,14 +31,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -48,36 +46,58 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.FormatAlignLeft
+import androidx.compose.material.icons.automirrored.filled.FormatIndentDecrease
+import androidx.compose.material.icons.automirrored.filled.FormatIndentIncrease
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
-import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.automirrored.filled.WrapText
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.ControlPointDuplicate
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FindReplace
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.FormatSize
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,8 +107,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -104,6 +125,7 @@ import com.ayan.agent.ui.theme.JetBrainsMonoFontFamily
 import com.ayan.agent.ui.theme.LocalAppDarkTheme
 import com.ayan.agent.ui.theme.SuccessGreen
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private val CODING_SNIPPETS = listOf(
     "TAB" to ("    " to 0),
@@ -133,6 +155,7 @@ fun MiniChipButton(
         shape = RoundedCornerShape(6.dp),
         color = if (active) palette.statusBarBg.copy(alpha = 0.25f) else palette.sidebarBg,
         modifier = Modifier
+            .minimumInteractiveComponentSize()
             .border(
                 width = 1.dp,
                 color = if (active) palette.statusBarBg else palette.divider,
@@ -146,15 +169,30 @@ fun MiniChipButton(
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
             color = if (active) palette.statusBarBg else palette.text,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
         )
     }
 }
 
+private fun writeClipboard(context: Context, label: String, text: String) {
+    if (text.isEmpty()) return
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+private fun readClipboard(context: Context): String {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
+    val clip = cm.primaryClip ?: return ""
+    if (clip.itemCount <= 0) return ""
+    return clip.getItemAt(0).coerceToText(context)?.toString().orEmpty()
+}
+
 /**
- * High-performance VS Code-grade IDE screen:
- * - Isolated recomposition scopes so typing only recomposes the code canvas & Ln/Col readout
- * - Sleek animated VS Code-style Find & Replace panel with match counter, steppers & expandable Replace
+ * Mobile-first 3-Page VS Code Studio screen designed for all phone sizes & low-DPI screens:
+ * - Bottom Navigation Bar: Code | Search | Terminal (each page gets full screen!)
+ * - File Tree Explorer inside a sleek slide-out ModalNavigationDrawer (3-line Menu icon)
+ * - Custom native-style floating selection toolbar (Copy, Cut, Paste, Select All, Find, Replace,
+ *   Global Search, Comment, Duplicate, Indent/Outdent, Undo/Redo) shown directly on long-press / select!
  */
 @Composable
 fun CodeEditorScreen(
@@ -162,15 +200,18 @@ fun CodeEditorScreen(
     onBack: () -> Unit = {}
 ) {
     val vm: EditorViewModel = viewModel()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val isDark = LocalAppDarkTheme.current
     val themeMode by vm.themeModeFlow.collectAsState(initial = "system")
     val colorScheme = MaterialTheme.colorScheme
     val palette = remember(colorScheme, isDark) { codePaletteFromTheme(colorScheme, isDark) }
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+
+    val selectionMenuState = remember { CodeSelectionMenuState() }
+    val customTextToolbar = remember(selectionMenuState) { CodeCustomTextToolbar(selectionMenuState) }
 
     var nameQuery by remember { mutableStateOf("") }
-    var showSearch by remember { mutableStateOf(false) }
-    var showRightTree by remember { mutableStateOf(true) }
-
     var createIsDir by remember { mutableStateOf<Boolean?>(null) }
     var createParent by remember { mutableStateOf<EditorFile?>(null) }
     var createInput by remember { mutableStateOf("") }
@@ -179,6 +220,7 @@ fun CodeEditorScreen(
     var deleteTarget by remember { mutableStateOf<EditorFile?>(null) }
     var showGoToLine by remember { mutableStateOf(false) }
     var goToLineInput by remember { mutableStateOf("") }
+    var showReplaceAllConfirm by remember { mutableStateOf(false) }
 
     var minAnimationDone by remember { mutableStateOf(false) }
 
@@ -190,6 +232,33 @@ fun CodeEditorScreen(
         minAnimationDone = true
     }
 
+    // Hide floating selection bar when leaving Code page or opening drawer
+    LaunchedEffect(vm.activePage, drawerState.isOpen) {
+        if (vm.activePage != EditorPage.CODE || drawerState.isOpen) {
+            selectionMenuState.hide()
+        }
+    }
+
+    // Smart back handling: Drawer -> Code Page -> Exit Editor
+    BackHandler(enabled = drawerState.isOpen || vm.activePage != EditorPage.CODE || selectionMenuState.visible) {
+        when {
+            selectionMenuState.visible -> selectionMenuState.hide()
+            drawerState.isOpen -> scope.launch { drawerState.close() }
+            vm.activePage != EditorPage.CODE -> vm.activePage = EditorPage.CODE
+        }
+    }
+
+    val doCopy: () -> Unit = {
+        writeClipboard(context, "Ayan Code", vm.getCopyOrLineText())
+    }
+    val doCut: () -> Unit = {
+        writeClipboard(context, "Ayan Code", vm.cutSelectionOrLine())
+    }
+    val doPaste: () -> Unit = {
+        vm.pasteText(readClipboard(context))
+    }
+
+    val dirtyCount = vm.dirtyFileIds.size
     val showEntryLoading = !minAnimationDone || (vm.treeLoading && vm.entries.isEmpty())
 
     Crossfade(
@@ -209,54 +278,25 @@ fun CodeEditorScreen(
                     .navigationBarsPadding()
             )
         } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(palette.editorBg)
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .imePadding()
-            ) {
-        EditorTopActionBar(
-            vm = vm,
-            palette = palette,
-            themeMode = themeMode,
-            showSearch = showSearch,
-            showRightTree = showRightTree,
-            onBack = onBack,
-            onToggleSearch = { showSearch = !showSearch },
-            onToggleTree = { showRightTree = !showRightTree }
-        )
-        HorizontalDivider(color = palette.divider)
-
-        EditorFindReplacePanel(
-            visible = showSearch,
-            vm = vm,
-            palette = palette,
-            onClose = { showSearch = false }
-        )
-
-        BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            run {
-                val availableWidth = maxWidth
-            val density = LocalDensity.current
-            val defaultTreeWidth = if (availableWidth >= 600.dp) 245.dp
-            else (availableWidth * 0.39f).coerceIn(136.dp, 178.dp)
-            var treeWidth by remember(availableWidth) { mutableStateOf(defaultTreeWidth) }
-            val minTreeWidth = 120.dp
-            val maxTreeWidth = (availableWidth * 0.72f).coerceAtLeast(160.dp)
-
-            Row(modifier = Modifier.fillMaxSize()) {
-                AnimatedVisibility(
-                    visible = showRightTree,
-                    enter = expandHorizontally(spring(stiffness = Spring.StiffnessMedium)) + fadeIn(),
-                    exit = shrinkHorizontally(spring(stiffness = Spring.StiffnessMedium)) + fadeOut()
-                ) {
-                    Row(modifier = Modifier.fillMaxHeight()) {
+            ModalNavigationDrawer(
+                drawerState = drawerState,
+                gesturesEnabled = vm.activePage == EditorPage.CODE,
+                drawerContent = {
+                    ModalDrawerSheet(
+                        drawerShape = RoundedCornerShape(topEnd = 24.dp, bottomEnd = 24.dp),
+                        drawerContainerColor = palette.sidebarBg,
+                        drawerContentColor = palette.text,
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .width(304.dp)
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .testTag("editor_file_drawer")
+                    ) {
                         LeftFileTreePanel(
                             vm = vm,
                             palette = palette,
-                            width = treeWidth,
+                            width = 304.dp,
                             nameQuery = nameQuery,
                             onNameQueryChange = { nameQuery = it },
                             onNewFile = { parent ->
@@ -271,78 +311,235 @@ fun CodeEditorScreen(
                                 renameTarget = entry
                                 renameInput = entry.name
                             },
-                            onDelete = { entry -> deleteTarget = entry }
-                        )
-
-                        Box(
-                            modifier = Modifier
-                                .width(8.dp)
-                                .fillMaxHeight()
-                                .background(palette.divider.copy(alpha = 0.45f))
-                                .pointerInput(availableWidth) {
-                                    detectHorizontalDragGestures { change, dragAmount ->
-                                        change.consume()
-                                        val deltaDp = with(density) { dragAmount.toDp() }
-                                        treeWidth = (treeWidth + deltaDp).coerceIn(minTreeWidth, maxTreeWidth)
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(2.dp)
-                                    .height(36.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(palette.gutterText.copy(alpha = 0.6f))
-                            )
-                        }
-                    }
-                }
-
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .background(palette.editorBg)
-                ) {
-                    EditorTabsBar(vm = vm, palette = palette)
-
-                    val activeFile = vm.currentFile
-                    if (activeFile != null) {
-                        EditorBreadcrumbBar(
-                            vm = vm,
-                            activeFile = activeFile,
-                            palette = palette,
-                            onClickLineCol = {
-                                goToLineInput = vm.cursorLineCol.first.toString()
-                                showGoToLine = true
+                            onDelete = { entry -> deleteTarget = entry },
+                            onFileOpened = {
+                                vm.activePage = EditorPage.CODE
+                                scope.launch { drawerState.close() }
+                            },
+                            onCloseDrawer = {
+                                scope.launch { drawerState.close() }
                             }
                         )
-                        HorizontalDivider(color = palette.divider)
-
-                        EditorCodeCanvas(
-                            vm = vm,
-                            activeFile = activeFile,
-                            palette = palette,
-                            modifier = Modifier.weight(1f).fillMaxWidth()
-                        )
-
-                        HorizontalDivider(color = palette.divider)
-                        EditorCodingKeysBar(vm = vm, palette = palette)
-                    } else {
-                        EditorEmptyWelcomeState(
-                            palette = palette,
-                            showExplorerButton = !showRightTree,
-                            onShowExplorer = { showRightTree = true },
-                            modifier = Modifier.weight(1f).fillMaxWidth()
-                        )
                     }
+                }
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(palette.editorBg)
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .imePadding()
+                ) {
+                    EditorTopActionBar(
+                        vm = vm,
+                        palette = palette,
+                        themeMode = themeMode,
+                        onBack = onBack,
+                        onOpenDrawer = { scope.launch { drawerState.open() } },
+                        onToggleFind = {
+                            if (vm.activePage != EditorPage.CODE) {
+                                vm.activePage = EditorPage.CODE
+                                vm.prefillFindFromSelection(openReplace = false)
+                            } else if (vm.showFindBar) {
+                                vm.showFindBar = false
+                            } else {
+                                vm.prefillFindFromSelection(openReplace = false)
+                            }
+                        },
+                        onOpenPalette = { vm.showCommandPalette = true },
+                        onGoToLine = {
+                            goToLineInput = vm.cursorLineCol.first.toString()
+                            showGoToLine = true
+                        }
+                    )
+                    HorizontalDivider(color = palette.divider)
+
+                    // 2 Full-Screen Pages switched via Bottom Navigation Bar: Code | Search
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        Crossfade(
+                            targetState = if (vm.activePage == EditorPage.SEARCH) EditorPage.SEARCH else EditorPage.CODE,
+                            animationSpec = tween(160),
+                            label = "editorPageCrossfade",
+                            modifier = Modifier.fillMaxSize()
+                        ) { page ->
+                            when (page) {
+                                EditorPage.CODE -> {
+                                    Column(modifier = Modifier.fillMaxSize()) {
+                                        EditorFindReplacePanel(
+                                            visible = vm.showFindBar,
+                                            vm = vm,
+                                            palette = palette,
+                                            onRequestReplaceAllConfirm = { showReplaceAllConfirm = true },
+                                            onOpenFullSearch = {
+                                                vm.showFindBar = false
+                                                vm.activePage = EditorPage.SEARCH
+                                                if (vm.findQuery.isNotBlank()) vm.searchWorkspace()
+                                            },
+                                            onClose = { vm.showFindBar = false }
+                                        )
+
+                                        EditorTabsBar(vm = vm, palette = palette)
+
+                                        val activeFile = vm.currentFile
+                                        if (activeFile != null) {
+                                            EditorBreadcrumbBar(
+                                                vm = vm,
+                                                activeFile = activeFile,
+                                                palette = palette,
+                                                onClickLineCol = {
+                                                    goToLineInput = vm.cursorLineCol.first.toString()
+                                                    showGoToLine = true
+                                                }
+                                            )
+                                            HorizontalDivider(color = palette.divider)
+
+                                            // Wrap code canvas with our custom TextToolbar for native-style long-press menu!
+                                            CompositionLocalProvider(LocalTextToolbar provides customTextToolbar) {
+                                                EditorCodeCanvas(
+                                                    vm = vm,
+                                                    activeFile = activeFile,
+                                                    palette = palette,
+                                                    highlightSearch = vm.showFindBar || vm.contextSearchHits.isNotEmpty(),
+                                                    modifier = Modifier.weight(1f).fillMaxWidth()
+                                                )
+                                            }
+
+                                            HorizontalDivider(color = palette.divider)
+                                            EditorCodingKeysBar(vm = vm, palette = palette)
+                                        } else {
+                                            EditorEmptyWelcomeState(
+                                                palette = palette,
+                                                onOpenFilesDrawer = { scope.launch { drawerState.open() } },
+                                                onOpenSearchPage = { vm.activePage = EditorPage.SEARCH },
+                                                modifier = Modifier.weight(1f).fillMaxWidth()
+                                            )
+                                        }
+                                    }
+                                }
+
+                                EditorPage.SEARCH, EditorPage.TERMINAL -> {
+                                    SearchReplaceFullPage(
+                                        vm = vm,
+                                        palette = palette,
+                                        onRequestReplaceAllConfirm = { showReplaceAllConfirm = true }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 2-Tab Bottom Navigation Bar: Code | Search
+                    EditorBottomNavBar(
+                        activePage = vm.activePage,
+                        dirtyCount = dirtyCount,
+                        searchHitCount = vm.contextSearchHits.size,
+                        palette = palette,
+                        onSelectPage = { vm.activePage = it }
+                    )
                 }
             }
         }
+    }
+
+    // Floating custom selection toolbar anchored directly to long-pressed / selected code!
+    CodeFloatingSelectionToolbarHost(
+        menuState = selectionMenuState,
+        palette = palette,
+        selectionLength = vm.selectionLength,
+        onFallbackCopy = doCopy,
+        onFallbackCut = doCut,
+        onFallbackPaste = doPaste,
+        onFallbackSelectAll = { vm.selectAll() },
+        onFindSelected = { vm.prefillFindFromSelection(openReplace = false) },
+        onReplaceSelected = { vm.prefillFindFromSelection(openReplace = true) },
+        onWorkspaceSearchSelected = { vm.openWorkspaceSearchFromSelection() },
+        onToggleComment = { vm.toggleLineComment() },
+        onDuplicate = { vm.duplicateSelectionOrLine() },
+        onIndent = { vm.indentSelection(outdent = false) },
+        onOutdent = { vm.indentSelection(outdent = true) },
+        onUndo = { vm.undo() },
+        onRedo = { vm.redo() }
+    )
+
+    if (vm.showCommandPalette) {
+        val commands = remember(vm.currentFile?.id, vm.wordWrap, vm.smartIndent, vm.activePage) {
+            buildList {
+                add(PaletteCommand("files", "View: Open File Explorer Drawer", "View", Icons.Default.FolderOpen) {
+                    scope.launch { drawerState.open() }
+                })
+                add(PaletteCommand("page_code", "View: Go to Code Page", "Nav", Icons.Default.Code) {
+                    vm.activePage = EditorPage.CODE
+                })
+                add(PaletteCommand("page_search", "View: Go to Search & Replace Page", "Nav", Icons.Default.Search) {
+                    vm.activePage = EditorPage.SEARCH
+                })
+                add(PaletteCommand("save", "File: Save Active File", "File", Icons.Default.Save) { vm.saveCurrent() })
+                add(PaletteCommand("save_all", "File: Save All Open Files", "File", Icons.Default.Save) { vm.saveAll() })
+                add(PaletteCommand("new_file", "File: New File", "File", Icons.Default.FolderOpen) {
+                    createParent = null; createIsDir = false
+                })
+                add(PaletteCommand("copy_path", "File: Copy Active Path", "File", Icons.Default.ContentCopy) {
+                    writeClipboard(context, "File Path", vm.copyCurrentPath())
+                })
+                add(PaletteCommand("close_all", "View: Close All Tabs", "Tabs", Icons.Default.Close) { vm.closeAllTabs() })
+                add(PaletteCommand("find", "Edit: Find in File", "Search", Icons.Default.Search) {
+                    vm.activePage = EditorPage.CODE
+                    vm.prefillFindFromSelection(openReplace = false)
+                })
+                add(PaletteCommand("replace", "Edit: Find & Replace in File", "Search", Icons.Default.FindReplace) {
+                    vm.activePage = EditorPage.CODE
+                    vm.prefillFindFromSelection(openReplace = true)
+                })
+                add(PaletteCommand("ws_search", "Search: Workspace Context Search", "Search", Icons.Default.Search) {
+                    vm.openWorkspaceSearchFromSelection()
+                })
+                add(PaletteCommand("goto", "Go: Go to Line…", "Nav", Icons.Default.Tune) {
+                    goToLineInput = vm.cursorLineCol.first.toString()
+                    showGoToLine = true
+                })
+                add(PaletteCommand("copy", "Edit: Copy Selection / Line", "Edit", Icons.Default.ContentCopy, doCopy))
+                add(PaletteCommand("cut", "Edit: Cut Selection / Line", "Edit", Icons.Default.ContentCut, doCut))
+                add(PaletteCommand("paste", "Edit: Paste", "Edit", Icons.Default.ContentPaste, doPaste))
+                add(PaletteCommand("sel_all", "Edit: Select All", "Edit", Icons.Default.SelectAll) { vm.selectAll() })
+                add(PaletteCommand("comment", "Edit: Toggle Line Comment", "Edit", Icons.Default.Code) { vm.toggleLineComment() })
+                add(PaletteCommand("dup", "Edit: Duplicate Line / Selection", "Edit", Icons.Default.ControlPointDuplicate) { vm.duplicateSelectionOrLine() })
+                add(PaletteCommand("indent", "Edit: Indent Lines", "Edit", Icons.AutoMirrored.Filled.FormatIndentIncrease) { vm.indentSelection(false) })
+                add(PaletteCommand("outdent", "Edit: Outdent Lines", "Edit", Icons.AutoMirrored.Filled.FormatIndentDecrease) { vm.indentSelection(true) })
+                add(PaletteCommand("format", "Edit: Format Document (Trim)", "Edit", Icons.AutoMirrored.Filled.FormatAlignLeft) { vm.formatCurrent() })
+                add(PaletteCommand("undo", "Edit: Undo", "Edit", Icons.AutoMirrored.Filled.Undo) { vm.undo() })
+                add(PaletteCommand("redo", "Edit: Redo", "Edit", Icons.AutoMirrored.Filled.Redo) { vm.redo() })
+                add(PaletteCommand("wrap", "View: Toggle Word Wrap (${if (vm.wordWrap) "ON" else "OFF"})", "View", Icons.AutoMirrored.Filled.WrapText) {
+                    vm.wordWrap = !vm.wordWrap
+                })
+                add(PaletteCommand("smart_indent", "Editor: Toggle Smart Auto-Indent (${if (vm.smartIndent) "ON" else "OFF"})", "Editor", Icons.Default.Code) {
+                    vm.smartIndent = !vm.smartIndent
+                })
+                add(PaletteCommand("font_up", "View: Zoom In (Font +)", "View", Icons.Default.FormatSize) { vm.adjustFontSize(1.5f) })
+                add(PaletteCommand("font_down", "View: Zoom Out (Font -)", "View", Icons.Default.FormatSize) { vm.adjustFontSize(-1.5f) })
+                add(PaletteCommand("theme", "Preferences: Cycle Theme Mode", "Theme", Icons.Default.BrightnessAuto) { vm.cycleThemeMode() })
             }
         }
-        }
+        CommandPaletteDialog(
+            commands = commands,
+            palette = palette,
+            onDismiss = { vm.showCommandPalette = false }
+        )
+    }
+
+    if (showReplaceAllConfirm) {
+        val fileCount = vm.contextSearchHits.map { it.file.id }.toSet().size
+        ReplaceAllConfirmDialog(
+            findQuery = vm.findQuery,
+            replaceQuery = vm.replaceQuery,
+            hitCount = vm.contextSearchHits.size,
+            fileCount = fileCount,
+            onConfirm = {
+                showReplaceAllConfirm = false
+                vm.replaceAll()
+            },
+            onDismiss = { showReplaceAllConfirm = false }
+        )
     }
 
     CodeEditorDialogs(
@@ -385,146 +582,292 @@ private fun EditorTopActionBar(
     vm: EditorViewModel,
     palette: CodePalette,
     themeMode: String,
-    showSearch: Boolean,
-    showRightTree: Boolean,
     onBack: () -> Unit,
-    onToggleSearch: () -> Unit,
-    onToggleTree: () -> Unit
+    onOpenDrawer: () -> Unit,
+    onToggleFind: () -> Unit,
+    onOpenPalette: () -> Unit,
+    onGoToLine: () -> Unit
 ) {
+    var overflowOpen by remember { mutableStateOf(false) }
+    val activeFile = vm.currentFile
+    val isDirty = vm.isCurrentDirty
+    val langLabel = remember(activeFile?.name) {
+        activeFile?.let { detectLanguageLabel(it.name) }
+    }
+    val saveBg by animateColorAsState(
+        targetValue = if (isDirty) palette.statusBarBg else palette.sidebarBg,
+        animationSpec = tween(200),
+        label = "modernSaveBg"
+    )
+    val saveFg by animateColorAsState(
+        targetValue = if (isDirty) palette.statusBarText else SuccessGreen,
+        animationSpec = tween(200),
+        label = "modernSaveFg"
+    )
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(48.dp)
-            .background(palette.tabBarBg)
-            .padding(horizontal = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .background(palette.editorBg)
+            .padding(horizontal = 8.dp, vertical = 7.dp)
+            .testTag("editor_modern_top_bar"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        IconButton(
-            onClick = onBack,
-            modifier = Modifier.testTag("editor_back_button")
-        ) {
-            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = palette.text)
-        }
-        Image(
-            painter = painterResource(id = R.drawable.app_icon),
-            contentDescription = "Ayan Agent Logo",
+        // Back button inside soft tonal rounded chip
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = palette.tabBarBg,
             modifier = Modifier
-                .size(28.dp)
-                .clip(RoundedCornerShape(6.dp))
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = vm.folderTitle,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.text,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = vm.status,
-                fontSize = 10.sp,
-                color = palette.mutedText,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        IconButton(
-            onClick = onToggleSearch,
-            modifier = Modifier.size(36.dp).testTag("editor_search_toggle")
+                .minimumInteractiveComponentSize()
+                .size(40.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClick = onBack)
+                .testTag("editor_back_button")
         ) {
-            Icon(
-                Icons.Default.Search,
-                contentDescription = "Search & Replace",
-                tint = if (showSearch) palette.statusBarBg else palette.text
-            )
-        }
-        IconButton(
-            onClick = { vm.undo() },
-            modifier = Modifier.size(36.dp).testTag("editor_undo_button")
-        ) {
-            Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo", tint = palette.text)
-        }
-        IconButton(
-            onClick = { vm.redo() },
-            modifier = Modifier.size(36.dp).testTag("editor_redo_button")
-        ) {
-            Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo", tint = palette.text)
-        }
-        val saveTint by animateColorAsState(
-            targetValue = if (vm.isCurrentDirty) palette.statusBarBg else SuccessGreen,
-            animationSpec = tween(180),
-            label = "saveTint"
-        )
-        IconButton(
-            onClick = { vm.saveCurrent() },
-            enabled = vm.currentFile != null,
-            modifier = Modifier.size(36.dp).testTag("editor_save_button")
-        ) {
-            AnimatedContent(
-                targetState = vm.isCurrentDirty,
-                transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
-                label = "saveIconSwap"
-            ) { dirty ->
+            Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    if (dirty) Icons.Default.Save else Icons.Default.Check,
-                    contentDescription = "Save",
-                    tint = saveTint
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back",
+                    tint = palette.text,
+                    modifier = Modifier.size(19.dp)
                 )
             }
         }
-        IconButton(
-            onClick = { vm.cycleThemeMode() },
-            modifier = Modifier.size(36.dp).testTag("editor_theme_toggle")
+
+        // 3-line Hamburger File Drawer button inside tonal chip
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = palette.statusBarBg.copy(alpha = 0.14f),
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .size(40.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClick = onOpenDrawer)
+                .testTag("editor_open_drawer_button")
         ) {
-            Icon(
-                imageVector = when (themeMode) {
-                    "light" -> Icons.Default.LightMode
-                    "dark" -> Icons.Default.DarkMode
-                    else -> Icons.Default.BrightnessAuto
-                },
-                contentDescription = "Cycle Theme (System/Light/Dark)",
-                tint = palette.text,
-                modifier = Modifier.size(18.dp)
-            )
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    Icons.Default.Menu,
+                    contentDescription = "Open File Explorer",
+                    tint = palette.statusBarBg,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
-        IconButton(
-            onClick = onToggleTree,
-            modifier = Modifier.size(36.dp).testTag("editor_toggle_tree_button")
+
+        // Center modern title pill with file badge, name, dirty dot & language chip
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 2.dp),
+            verticalArrangement = Arrangement.Center
         ) {
-            Icon(
-                Icons.Default.AccountTree,
-                contentDescription = "Toggle File Tree",
-                tint = if (showRightTree) palette.statusBarBg else palette.text,
-                modifier = Modifier.size(19.dp)
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                if (activeFile != null) {
+                    FileIconBadge(fileName = activeFile.name, isDirectory = false, size = 15.dp)
+                }
+                Text(
+                    text = activeFile?.name ?: vm.folderTitle,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (isDirty) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFF59E0B))
+                    )
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                if (langLabel != null) {
+                    Text(
+                        text = langLabel,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.statusBarBg,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(palette.statusBarBg.copy(alpha = 0.14f))
+                            .padding(horizontal = 5.dp, vertical = 0.5.dp)
+                    )
+                }
+                Text(
+                    text = when {
+                        activeFile == null -> "${vm.files.size} files"
+                        isDirty -> "Unsaved"
+                        else -> "Saved"
+                    },
+                    fontSize = 10.sp,
+                    color = if (isDirty) Color(0xFFF59E0B) else palette.mutedText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        // Animated modern Save pill
+        if (activeFile != null) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = saveBg,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .height(40.dp)
+                    .border(
+                        width = if (isDirty) 0.dp else 0.8.dp,
+                        color = if (isDirty) Color.Transparent else palette.divider,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { vm.saveCurrent() }
+                    .testTag("editor_save_button")
+            ) {
+                AnimatedContent(
+                    targetState = isDirty,
+                    transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(100)) },
+                    label = "modernSaveContent"
+                ) { dirty ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (dirty) Icons.Default.Save else Icons.Default.Check,
+                            contentDescription = "Save",
+                            tint = saveFg,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (dirty) "Save" else "OK",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = saveFg
+                        )
+                    }
+                }
+            }
+        }
+
+        // Clean overflow menu for Find, Palette, Format, Go to Line, Theme, Save All, Close All
+        Box {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.tabBarBg,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { overflowOpen = true }
+                    .testTag("editor_overflow_menu_button")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        Icons.Default.MoreVert,
+                        contentDescription = "More actions",
+                        tint = palette.text,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
+            DropdownMenu(
+                expanded = overflowOpen,
+                onDismissRequest = { overflowOpen = false }
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Find in File") },
+                    leadingIcon = { Icon(Icons.Default.Search, null) },
+                    onClick = { overflowOpen = false; onToggleFind() }
+                )
+                DropdownMenuItem(
+                    text = { Text("Command Palette") },
+                    leadingIcon = { Icon(Icons.Default.Tune, null) },
+                    onClick = { overflowOpen = false; onOpenPalette() }
+                )
+                if (activeFile != null) {
+                    DropdownMenuItem(
+                        text = { Text("Format Document") },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.FormatAlignLeft, null) },
+                        onClick = { overflowOpen = false; vm.formatCurrent() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Go to Line…") },
+                        leadingIcon = { Icon(Icons.Default.Code, null) },
+                        onClick = { overflowOpen = false; onGoToLine() }
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text("Save All Open Files") },
+                    leadingIcon = { Icon(Icons.Default.Save, null) },
+                    onClick = { overflowOpen = false; vm.saveAll() }
+                )
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            when (themeMode) {
+                                "light" -> "Theme: Light (Tap to switch)"
+                                "dark" -> "Theme: Dark (Tap to switch)"
+                                else -> "Theme: System (Tap to switch)"
+                            }
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = when (themeMode) {
+                                "light" -> Icons.Default.LightMode
+                                "dark" -> Icons.Default.DarkMode
+                                else -> Icons.Default.BrightnessAuto
+                            },
+                            null
+                        )
+                    },
+                    onClick = { overflowOpen = false; vm.cycleThemeMode() }
+                )
+                if (vm.openTabs.isNotEmpty()) {
+                    DropdownMenuItem(
+                        text = { Text("Close All Tabs") },
+                        leadingIcon = { Icon(Icons.Default.Close, null) },
+                        onClick = { overflowOpen = false; vm.closeAllTabs() }
+                    )
+                }
+            }
         }
     }
 }
 
 /**
- * Sleek, compact VS Code-style animated Find & Replace dock.
+ * Compact collapsible in-file Find & Replace bar inside the Code page.
+ * For full workspace context search, tap "All Files" to open the dedicated Search page.
  */
 @Composable
 private fun EditorFindReplacePanel(
     visible: Boolean,
     vm: EditorViewModel,
     palette: CodePalette,
+    onRequestReplaceAllConfirm: () -> Unit,
+    onOpenFullSearch: () -> Unit,
     onClose: () -> Unit
 ) {
-    var textQuery by remember { mutableStateOf("") }
-    var replaceWith by remember { mutableStateOf("") }
-    var matchCase by remember { mutableStateOf(false) }
-    var useRegex by remember { mutableStateOf(false) }
-    var replaceExpanded by remember { mutableStateOf(true) }
-    var activeMatchLabel by remember { mutableStateOf("") }
-
-    val currentMatchCount by remember(textQuery, matchCase, useRegex) {
-        derivedStateOf {
-            if (textQuery.isEmpty() || vm.currentFile == null) 0
-            else vm.findMatchesInCurrent(textQuery, matchCase, useRegex).size
-        }
+    val totalMatches = vm.currentMatches.size
+    val activeIdxDisplay = if (vm.activeMatchIndex in vm.currentMatches.indices) {
+        "${vm.activeMatchIndex + 1}/$totalMatches"
+    } else if (totalMatches > 0) {
+        "$totalMatches"
+    } else {
+        "0"
     }
 
     AnimatedVisibility(
@@ -532,256 +875,117 @@ private fun EditorFindReplacePanel(
         enter = expandVertically(spring(dampingRatio = 0.85f, stiffness = 420f)) + fadeIn(),
         exit = shrinkVertically(spring(stiffness = 450f)) + fadeOut()
     ) {
-        Column(
+        Surface(
+            color = palette.sidebarBg,
             modifier = Modifier
                 .fillMaxWidth()
-                .background(palette.tabBarBg)
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+                .testTag("editor_find_replace_panel")
         ) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = palette.sidebarBg,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, palette.divider, RoundedCornerShape(12.dp))
+            Column(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-                Column(
-                    modifier = Modifier.padding(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    // Row 1: Find Input + Match Counter + Stepper + Toggles + Close
+                    IconButton(onClick = { vm.replaceExpanded = !vm.replaceExpanded }) {
+                        Icon(
+                            imageVector = if (vm.replaceExpanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
+                            contentDescription = "Toggle Replace",
+                            tint = palette.mutedText,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    CompactEditorField(
+                        value = vm.findQuery,
+                        onValueChange = {
+                            vm.findQuery = it
+                            vm.activeMatchIndex = -1
+                            vm.lastSearchError = null
+                        },
+                        placeholder = "Find in file…",
+                        palette = palette,
+                        trailingBadge = if (vm.findQuery.isEmpty()) null else activeIdxDisplay,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = { vm.stepMatchInCurrent(forward = false) },
+                        enabled = vm.findQuery.isNotEmpty() && vm.currentFile != null
+                    ) {
+                        Icon(Icons.Default.ArrowUpward, contentDescription = "Previous match", tint = palette.text, modifier = Modifier.size(17.dp))
+                    }
+                    IconButton(
+                        onClick = { vm.stepMatchInCurrent(forward = true) },
+                        enabled = vm.findQuery.isNotEmpty() && vm.currentFile != null
+                    ) {
+                        Icon(Icons.Default.ArrowDownward, contentDescription = "Next match", tint = palette.text, modifier = Modifier.size(17.dp))
+                    }
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.Default.Close, contentDescription = "Close find bar", tint = palette.mutedText, modifier = Modifier.size(17.dp))
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    FindTogglePill("Aa", vm.matchCase, palette) { vm.matchCase = !vm.matchCase }
+                    FindTogglePill("ab", vm.wholeWord, palette) { vm.wholeWord = !vm.wholeWord }
+                    FindTogglePill(".*", vm.useRegex, palette) { vm.useRegex = !vm.useRegex }
+                    FindTogglePill("AB", vm.preserveCase, palette) { vm.preserveCase = !vm.preserveCase }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    FindActionPill("All Files", accented = false, palette = palette, enabled = true, onClick = onOpenFullSearch)
+                }
+
+                vm.lastSearchError?.let { err ->
+                    Text(
+                        text = err,
+                        fontSize = 10.5.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = vm.replaceExpanded,
+                    enter = expandVertically(spring(stiffness = 420f)) + fadeIn(),
+                    exit = shrinkVertically(spring(stiffness = 420f)) + fadeOut()
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        IconButton(
-                            onClick = { replaceExpanded = !replaceExpanded },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (replaceExpanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
-                                contentDescription = "Toggle Replace",
-                                tint = palette.mutedText,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-
+                        Icon(
+                            Icons.Default.FindReplace,
+                            contentDescription = null,
+                            tint = palette.statusBarBg,
+                            modifier = Modifier.padding(horizontal = 6.dp).size(16.dp)
+                        )
                         CompactEditorField(
-                            value = textQuery,
-                            onValueChange = {
-                                textQuery = it
-                                activeMatchLabel = ""
-                            },
-                            placeholder = "Find…",
+                            value = vm.replaceQuery,
+                            onValueChange = { vm.replaceQuery = it },
+                            placeholder = "Replace… (\$1)",
                             palette = palette,
-                            trailingBadge = when {
-                                textQuery.isEmpty() -> null
-                                activeMatchLabel.isNotEmpty() -> activeMatchLabel
-                                currentMatchCount > 0 -> "$currentMatchCount"
-                                else -> "0"
-                            },
                             modifier = Modifier.weight(1f)
                         )
-
-                        FindTogglePill(
-                            label = "Aa",
-                            active = matchCase,
-                            palette = palette,
-                            onClick = { matchCase = !matchCase }
-                        )
-                        FindTogglePill(
-                            label = ".*",
-                            active = useRegex,
-                            palette = palette,
-                            onClick = { useRegex = !useRegex }
-                        )
-
-                        IconButton(
-                            onClick = {
-                                val (idx, total) = vm.stepMatchInCurrent(textQuery, matchCase, useRegex, forward = false)
-                                activeMatchLabel = if (total > 0) "$idx/$total" else "0"
-                            },
-                            enabled = textQuery.isNotEmpty() && vm.currentFile != null,
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.ArrowUpward,
-                                contentDescription = "Previous match",
-                                tint = palette.text,
-                                modifier = Modifier.size(15.dp)
-                            )
+                        FindActionPill("1×", accented = false, palette = palette, enabled = vm.findQuery.isNotEmpty() && vm.currentFile != null) {
+                            vm.replaceNextInCurrent()
                         }
-                        IconButton(
-                            onClick = {
-                                val (idx, total) = vm.stepMatchInCurrent(textQuery, matchCase, useRegex, forward = true)
-                                activeMatchLabel = if (total > 0) "$idx/$total" else "0"
-                            },
-                            enabled = textQuery.isNotEmpty() && vm.currentFile != null,
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.ArrowDownward,
-                                contentDescription = "Next match",
-                                tint = palette.text,
-                                modifier = Modifier.size(15.dp)
-                            )
+                        FindActionPill("File", accented = false, palette = palette, enabled = vm.findQuery.isNotEmpty() && vm.currentFile != null) {
+                            vm.replaceInCurrent()
                         }
-                        IconButton(
-                            onClick = onClose,
-                            modifier = Modifier.size(26.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.Close,
-                                contentDescription = "Close find panel",
-                                tint = palette.mutedText,
-                                modifier = Modifier.size(15.dp)
-                            )
-                        }
-                    }
-
-                    // Row 2: Expandable Replace Input + 1x / File / All Actions
-                    AnimatedVisibility(
-                        visible = replaceExpanded,
-                        enter = expandVertically(spring(stiffness = 420f)) + fadeIn(),
-                        exit = shrinkVertically(spring(stiffness = 420f)) + fadeOut()
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Box(
-                                modifier = Modifier.size(28.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    Icons.Default.FindReplace,
-                                    contentDescription = null,
-                                    tint = palette.statusBarBg,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                            }
-
-                            CompactEditorField(
-                                value = replaceWith,
-                                onValueChange = { replaceWith = it },
-                                placeholder = "Replace with…",
-                                palette = palette,
-                                modifier = Modifier.weight(1f)
-                            )
-
-                            FindActionPill(
-                                label = "1×",
-                                accented = false,
-                                palette = palette,
-                                enabled = textQuery.isNotEmpty() && vm.currentFile != null,
-                                onClick = {
-                                    vm.replaceNextInCurrent(textQuery, replaceWith, matchCase, useRegex)
-                                    activeMatchLabel = ""
-                                }
-                            )
-                            FindActionPill(
-                                label = "File",
-                                accented = false,
-                                palette = palette,
-                                enabled = textQuery.isNotEmpty() && vm.currentFile != null,
-                                onClick = {
-                                    vm.replaceInCurrent(textQuery, replaceWith, matchCase, useRegex)
-                                    activeMatchLabel = ""
-                                }
-                            )
-                            FindActionPill(
-                                label = "All",
-                                accented = true,
-                                palette = palette,
-                                enabled = textQuery.isNotEmpty(),
-                                onClick = { vm.replaceAll(textQuery, replaceWith, matchCase, useRegex) }
-                            )
-                            FindActionPill(
-                                label = "Scan",
-                                accented = false,
-                                palette = palette,
-                                enabled = textQuery.isNotEmpty(),
-                                onClick = { vm.searchText(textQuery, matchCase, useRegex) }
-                            )
-                        }
-                    }
-
-                    // Row 3: Workspace Search Hits
-                    AnimatedVisibility(visible = vm.searchHits.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            HorizontalDivider(color = palette.divider.copy(alpha = 0.6f))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "${vm.searchHits.size} workspace matches",
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.statusBarBg,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = "Clear",
-                                    fontSize = 10.5.sp,
-                                    color = palette.mutedText,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .clickable { vm.searchHits.clear() }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                            LazyColumn(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 108.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                items(vm.searchHits) { hit ->
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(palette.editorBg)
-                                            .clickable {
-                                                vm.openFile(hit.file)
-                                                vm.goToLine(hit.lineNo)
-                                            }
-                                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(6.dp)
-                                                .clip(CircleShape)
-                                                .background(fileExtensionBadgeColor(hit.file.name))
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = "${hit.file.name}:${hit.lineNo}",
-                                            fontSize = 10.5.sp,
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = palette.statusBarBg
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = hit.line,
-                                            fontSize = 10.5.sp,
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            color = palette.mutedText,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                    }
-                                }
-                            }
+                        FindActionPill("All", accented = true, palette = palette, enabled = vm.findQuery.isNotEmpty()) {
+                            onRequestReplaceAllConfirm()
                         }
                     }
                 }
+                HorizontalDivider(color = palette.divider)
             }
         }
     }
@@ -807,22 +1011,13 @@ private fun CompactEditorField(
     ) {
         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
             if (value.isEmpty()) {
-                Text(
-                    text = placeholder,
-                    fontSize = 11.5.sp,
-                    color = palette.gutterText,
-                    maxLines = 1
-                )
+                Text(text = placeholder, fontSize = 11.5.sp, color = palette.gutterText, maxLines = 1)
             }
             BasicTextField(
                 value = value,
                 onValueChange = onValueChange,
                 singleLine = true,
-                textStyle = TextStyle(
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 12.sp,
-                    color = palette.text
-                ),
+                textStyle = TextStyle(fontFamily = JetBrainsMonoFontFamily, fontSize = 12.sp, color = palette.text),
                 cursorBrush = SolidColor(palette.statusBarBg),
                 modifier = Modifier.fillMaxWidth()
             )
@@ -854,16 +1049,13 @@ private fun FindTogglePill(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
+            .minimumInteractiveComponentSize()
             .height(30.dp)
             .clip(RoundedCornerShape(7.dp))
             .background(if (active) palette.statusBarBg.copy(alpha = 0.24f) else palette.editorBg)
-            .border(
-                1.dp,
-                if (active) palette.statusBarBg else palette.divider,
-                RoundedCornerShape(7.dp)
-            )
+            .border(1.dp, if (active) palette.statusBarBg else palette.divider, RoundedCornerShape(7.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 7.dp)
+            .padding(horizontal = 8.dp)
     ) {
         Text(
             text = label,
@@ -896,79 +1088,88 @@ private fun FindActionPill(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
+            .minimumInteractiveComponentSize()
             .height(32.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(bg)
-            .border(
-                1.dp,
-                if (accented && enabled) palette.statusBarBg else palette.divider,
-                RoundedCornerShape(8.dp)
-            )
+            .border(1.dp, if (accented && enabled) palette.statusBarBg else palette.divider, RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 8.dp)
+            .padding(horizontal = 9.dp)
     ) {
-        Text(
-            text = label,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = fg
-        )
+        Text(text = label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = fg)
     }
 }
 
 @Composable
 private fun EditorTabsBar(vm: EditorViewModel, palette: CodePalette) {
+    var menuTabId by remember { mutableStateOf<String?>(null) }
+
     AnimatedVisibility(visible = vm.openTabs.isNotEmpty()) {
         LazyRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(palette.tabBarBg)
-                .padding(horizontal = 4.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                .padding(horizontal = 2.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             items(vm.openTabs, key = { it.id }) { tab ->
                 val isActive = vm.currentFile?.id == tab.id
                 val isDirty = vm.isFileDirty(tab.id)
                 val tabBg = if (isActive) palette.activeTabBg else palette.tabBarBg
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+
+                Column(
                     modifier = Modifier
                         .clip(RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp))
                         .background(tabBg)
-                        .border(
-                            width = if (isActive) 1.dp else 0.dp,
-                            color = if (isActive) palette.statusBarBg else Color.Transparent,
-                            shape = RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp)
-                        )
                         .clickable { vm.openFile(tab) }
-                        .padding(start = 8.dp, end = 2.dp, top = 5.dp, bottom = 5.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(fileExtensionBadgeColor(tab.name))
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .background(if (isActive) palette.activeLineAccent else Color.Transparent)
                     )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = if (isDirty) "• ${tab.name}" else tab.name,
-                        fontSize = 12.sp,
-                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (isActive) palette.text else palette.gutterText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.width(84.dp)
-                    )
-                    IconButton(
-                        onClick = { vm.closeTab(tab) },
-                        modifier = Modifier.size(20.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(start = 8.dp, end = 2.dp, top = 2.dp, bottom = 2.dp)
                     ) {
-                        Icon(
-                            Icons.Default.Close,
-                            contentDescription = "Close ${tab.name}",
-                            tint = palette.gutterText,
-                            modifier = Modifier.size(13.dp)
+                        FileIconBadge(fileName = tab.name, isDirectory = false, size = 14.dp)
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (isDirty) "● ${tab.name}" else tab.name,
+                            fontSize = 11.5.sp,
+                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isActive) palette.text else palette.gutterText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.width(86.dp)
                         )
+                        Box {
+                            IconButton(onClick = { menuTabId = tab.id }) {
+                                Icon(
+                                    Icons.Default.MoreVert,
+                                    contentDescription = "Tab options for ${tab.name}",
+                                    tint = palette.gutterText,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            DropdownMenu(expanded = menuTabId == tab.id, onDismissRequest = { menuTabId = null }) {
+                                DropdownMenuItem(
+                                    text = { Text("Save") },
+                                    onClick = {
+                                        menuTabId = null
+                                        if (vm.currentFile?.id != tab.id) vm.openFile(tab)
+                                        vm.saveCurrent()
+                                    }
+                                )
+                                DropdownMenuItem(text = { Text("Close") }, onClick = { menuTabId = null; vm.closeTab(tab) })
+                                DropdownMenuItem(text = { Text("Close Others") }, onClick = { menuTabId = null; vm.closeOtherTabs(tab) })
+                                DropdownMenuItem(text = { Text("Close All") }, onClick = { menuTabId = null; vm.closeAllTabs() })
+                            }
+                        }
+                        IconButton(onClick = { vm.closeTab(tab) }) {
+                            Icon(Icons.Default.Close, contentDescription = "Close ${tab.name}", tint = palette.gutterText, modifier = Modifier.size(14.dp))
+                        }
                     }
                 }
             }
@@ -983,74 +1184,45 @@ private fun EditorBreadcrumbBar(
     palette: CodePalette,
     onClickLineCol: () -> Unit
 ) {
+    val (curLine, curCol) = vm.cursorLineCol
+    val selLen = vm.selectionLength
+    val lang = remember(activeFile.name) { detectLanguageLabel(activeFile.name) }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.editorBg)
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
-            text = "${vm.folderTitle} › ${activeFile.path.replace("/", " › ")}",
+            text = "Ln $curLine, Col $curCol" + if (selLen > 0) " ($selLen sel)" else "",
+            fontFamily = JetBrainsMonoFontFamily,
             fontSize = 11.sp,
-            color = palette.mutedText,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.statusBarBg,
+            modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .clickable(onClick = onClickLineCol)
+                .padding(horizontal = 4.dp, vertical = 2.dp)
+        )
+        Text(text = lang, fontSize = 10.5.sp, color = palette.mutedText)
+        Text(
+            text = activeFile.path,
+            fontSize = 10.5.sp,
+            color = palette.gutterText,
             maxLines = 1
         )
-        CursorPositionBadge(vm = vm, palette = palette, onClick = onClickLineCol)
-        Spacer(modifier = Modifier.width(4.dp))
-        MiniChipButton(
-            label = "Wrap",
-            active = vm.wordWrap,
-            palette = palette,
-            onClick = { vm.wordWrap = !vm.wordWrap }
-        )
-        MiniChipButton(
-            label = "A-",
-            active = false,
-            palette = palette,
-            onClick = { vm.adjustFontSize(-1.5f) }
-        )
-        MiniChipButton(
-            label = "A+",
-            active = false,
-            palette = palette,
-            onClick = { vm.adjustFontSize(1.5f) }
-        )
-        MiniChipButton(
-            label = "Format",
-            active = false,
-            palette = palette,
-            onClick = { vm.formatCurrent() }
-        )
+        MiniChipButton("Wrap", vm.wordWrap, palette) { vm.wordWrap = !vm.wordWrap }
+        MiniChipButton("Indent", vm.smartIndent, palette) { vm.smartIndent = !vm.smartIndent }
+        MiniChipButton("A-", false, palette) { vm.adjustFontSize(-1.5f) }
+        MiniChipButton("A+", false, palette) { vm.adjustFontSize(1.5f) }
+        MiniChipButton("Format", false, palette) { vm.formatCurrent() }
         val anyTabDirty = vm.openTabs.any { vm.isFileDirty(it.id) }
-        MiniChipButton(
-            label = if (anyTabDirty) "Save All" else "Saved",
-            active = anyTabDirty,
-            palette = palette,
-            onClick = { vm.saveAll() }
-        )
+        MiniChipButton(if (anyTabDirty) "Save All" else "Saved", anyTabDirty, palette) { vm.saveAll() }
     }
-}
-
-@Composable
-private fun CursorPositionBadge(
-    vm: EditorViewModel,
-    palette: CodePalette,
-    onClick: () -> Unit
-) {
-    val (curLine, curCol) = vm.cursorLineCol
-    Text(
-        text = "Ln $curLine, Col $curCol",
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Medium,
-        color = palette.statusBarBg,
-        modifier = Modifier
-            .clip(RoundedCornerShape(4.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 1.dp)
-    )
 }
 
 @Composable
@@ -1058,6 +1230,7 @@ private fun EditorCodeCanvas(
     vm: EditorViewModel,
     activeFile: EditorFile,
     palette: CodePalette,
+    highlightSearch: Boolean,
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
@@ -1073,8 +1246,25 @@ private fun EditorCodeCanvas(
         }
     }
     val ext = remember(activeFile) { activeFile.name.substringAfterLast('.', "") }
-    val syntaxTransform = remember(palette, ext) {
-        CodeSyntaxVisualTransformation(palette, ext)
+    val matchRanges = if (highlightSearch) vm.currentMatches.map { it.range } else emptyList()
+    val activeRange = if (highlightSearch) vm.activeMatchRange else null
+    val syntaxTransform = remember(
+        palette,
+        ext,
+        highlightSearch,
+        vm.findQuery,
+        vm.matchCase,
+        vm.wholeWord,
+        vm.useRegex,
+        activeRange,
+        matchRanges
+    ) {
+        CodeSyntaxVisualTransformation(
+            palette = palette,
+            fileExtension = ext,
+            highlightRanges = matchRanges,
+            activeHighlightRange = activeRange
+        )
     }
     val lineHeightSp = remember(vm.fontSizeSp) { (vm.fontSizeSp * 1.48f).sp }
     val lineHeightPx = remember(lineHeightSp, density) { with(density) { lineHeightSp.toPx() } }
@@ -1090,8 +1280,15 @@ private fun EditorCodeCanvas(
         when {
             lineCount >= 1000 -> 46.dp
             lineCount >= 100 -> 38.dp
-            else -> 30.dp
+            else -> 32.dp
         }
+    }
+
+    LaunchedEffect(vm.scrollToLineRequest, lineHeightPx) {
+        val req = vm.scrollToLineRequest ?: return@LaunchedEffect
+        val targetLine = req.first
+        val targetY = ((targetLine - 4).coerceAtLeast(0) * lineHeightPx).toInt()
+        vScroll.animateScrollTo(targetY.coerceIn(0, vScroll.maxValue.coerceAtLeast(targetY)))
     }
 
     BoxWithConstraints(
@@ -1112,11 +1309,8 @@ private fun EditorCodeCanvas(
                     .drawBehind {
                         val activeLine = vm.cursorLineCol.first
                         val topY = (activeLine - 1).coerceAtLeast(0) * lineHeightPx
-                        drawRect(
-                            color = palette.activeLineBg,
-                            topLeft = Offset(0f, topY),
-                            size = Size(size.width, lineHeightPx)
-                        )
+                        drawRect(color = palette.activeLineBg, topLeft = Offset(0f, topY), size = Size(size.width, lineHeightPx))
+                        drawRect(color = palette.activeLineAccent, topLeft = Offset(0f, topY), size = Size(2.dp.toPx(), lineHeightPx))
                     }
                     .padding(end = 6.dp)
             ) {
@@ -1132,19 +1326,20 @@ private fun EditorCodeCanvas(
             }
 
             val textContainerModifier = if (vm.wordWrap) {
-                Modifier
-                    .weight(1f)
-                    .defaultMinSize(minHeight = editorMinHeight)
-                    .padding(horizontal = 8.dp)
+                Modifier.weight(1f).defaultMinSize(minHeight = editorMinHeight)
             } else {
-                Modifier
-                    .weight(1f)
-                    .defaultMinSize(minHeight = editorMinHeight)
-                    .horizontalScroll(hScroll)
-                    .padding(horizontal = 8.dp)
+                Modifier.weight(1f).defaultMinSize(minHeight = editorMinHeight).horizontalScroll(hScroll)
             }
 
-            Box(modifier = textContainerModifier) {
+            Box(
+                modifier = textContainerModifier
+                    .drawBehind {
+                        val activeLine = vm.cursorLineCol.first
+                        val topY = (activeLine - 1).coerceAtLeast(0) * lineHeightPx
+                        drawRect(color = palette.activeLineBg, topLeft = Offset(0f, topY), size = Size(size.width, lineHeightPx))
+                    }
+                    .padding(horizontal = 8.dp)
+            ) {
                 BasicTextField(
                     value = vm.codeValue,
                     onValueChange = { vm.onCodeChange(it) },
@@ -1169,7 +1364,7 @@ private fun EditorCodingKeysBar(vm: EditorViewModel, palette: CodePalette) {
             .background(palette.tabBarBg)
             .horizontalScroll(rememberScrollState())
             .padding(horizontal = 6.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         CODING_SNIPPETS.forEach { (label, pair) ->
             val (snippet, backOffset) = pair
@@ -1177,6 +1372,7 @@ private fun EditorCodingKeysBar(vm: EditorViewModel, palette: CodePalette) {
                 shape = RoundedCornerShape(6.dp),
                 color = palette.sidebarBg,
                 modifier = Modifier
+                    .minimumInteractiveComponentSize()
                     .border(1.dp, palette.divider, RoundedCornerShape(6.dp))
                     .clip(RoundedCornerShape(6.dp))
                     .clickable { vm.insertSnippet(snippet, backOffset) }
@@ -1197,8 +1393,8 @@ private fun EditorCodingKeysBar(vm: EditorViewModel, palette: CodePalette) {
 @Composable
 private fun EditorEmptyWelcomeState(
     palette: CodePalette,
-    showExplorerButton: Boolean,
-    onShowExplorer: () -> Unit,
+    onOpenFilesDrawer: () -> Unit,
+    onOpenSearchPage: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -1210,13 +1406,9 @@ private fun EditorEmptyWelcomeState(
                 painter = painterResource(id = R.drawable.app_icon),
                 contentDescription = "Ayan Agent Logo",
                 modifier = Modifier
-                    .size(80.dp)
+                    .size(76.dp)
                     .clip(RoundedCornerShape(20.dp))
-                    .border(
-                        1.5.dp,
-                        palette.statusBarBg.copy(alpha = 0.5f),
-                        RoundedCornerShape(20.dp)
-                    )
+                    .border(1.5.dp, palette.statusBarBg.copy(alpha = 0.5f), RoundedCornerShape(20.dp))
             )
             Spacer(modifier = Modifier.height(14.dp))
             Text(
@@ -1226,18 +1418,28 @@ private fun EditorEmptyWelcomeState(
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "বাম পাশের Explorer থেকে যেকোনো ফাইল সিলেক্ট করুন বা `+ File` দিয়ে নতুন ফাইল তৈরি করুন।",
+                text = "ওপরের ☰ মেনু বাটনে ক্লিক করে File Drawer খুলুন, অথবা নিচের Search ও Terminal ট্যাবে যান।",
                 fontSize = 13.sp,
                 color = palette.gutterText,
                 textAlign = TextAlign.Center
             )
-            if (showExplorerButton) {
-                Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
-                    onClick = onShowExplorer,
+                    onClick = onOpenFilesDrawer,
                     colors = ButtonDefaults.buttonColors(containerColor = palette.statusBarBg)
                 ) {
-                    Text("Explorer দেখান")
+                    Icon(Icons.Default.Menu, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Files")
+                }
+                Button(
+                    onClick = onOpenSearchPage,
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.tabBarBg, contentColor = palette.text)
+                ) {
+                    Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Search")
                 }
             }
         }

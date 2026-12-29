@@ -40,6 +40,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -94,6 +95,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.DataUsage
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
@@ -165,13 +167,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -220,18 +228,23 @@ import com.ayan.agent.data.StreamingAnswerPreview
 import com.ayan.agent.data.TransientNotice
 import com.ayan.agent.data.WorkspaceAccessStatus
 import com.ayan.agent.data.WorkspaceTools
+import com.ayan.agent.data.formatCompactTokens
+import com.ayan.agent.data.formatExactTokens
 import com.ayan.agent.data.browser.SessionBrowserManager
 import com.ayan.agent.data.github.GitHubClient
 import com.ayan.agent.data.github.GitHubConnector
 import com.ayan.agent.data.github.GitHubRepo
+import com.ayan.agent.data.provider.ApiLimitException
 import com.ayan.agent.data.provider.BuiltInProviders
 import com.ayan.agent.data.provider.ChatAttachment
 import com.ayan.agent.data.provider.DEFAULT_OLLAMA_BASE_URL
 import com.ayan.agent.data.provider.ModelFetcher
 import com.ayan.agent.data.provider.ModelInfo
 import com.ayan.agent.data.provider.OllamaConnector
-import com.ayan.agent.data.provider.POPULAR_FREE_MODELS
 import com.ayan.agent.data.provider.ProviderConfig
+import com.ayan.agent.data.provider.parseProviderErrorMessage
+import com.ayan.agent.data.provider.popularModelsForProvider
+import com.ayan.agent.ui.components.AgentThinkingShellCard
 import com.ayan.agent.ui.components.AnimatedCommandIcon
 import com.ayan.agent.ui.components.CommandVisualStatus
 import com.ayan.agent.ui.components.CustomFilePickerDialog
@@ -701,12 +714,13 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
             settingsStore.setProviderId(id)
             if (prev != id) {
                 val curModel = settingsStore.modelId.first()
+                val fetchedForNew = settingsStore.fetchedModelsMap.first()[id].orEmpty().map { it.id }
+                val curatedForNew = popularModelsForProvider(id).map { it.id }
                 val custom = settingsStore.customProviders.first()
-                val otherDefaults = BuiltInProviders.allProviders(custom)
-                    .filter { it.id != id }
-                    .map { it.defaultModel }
-                    .toSet()
-                if (curModel in otherDefaults || (id == "ollama" && curModel.contains("/"))) {
+                val newDefault = BuiltInProviders.byId(id, custom)?.defaultModel
+                val isValidForNew = curModel.isNotBlank() &&
+                    (curModel == newDefault || curModel in curatedForNew || curModel in fetchedForNew)
+                if (!isValidForNew) {
                     settingsStore.setModelId("")
                 }
             }
@@ -726,6 +740,16 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             settingsStore.setModelId(modelId)
             appendSystemMessage("মডেল পরিবর্তিত হয়েছে: $modelName\nএখন নিচের বক্সে প্রম্পট লিখে আবার চেষ্টা করুন।")
+        }
+    }
+
+    fun switchProviderAndModelWithFeedback(providerId: String, modelId: String, label: String) {
+        viewModelScope.launch {
+            settingsStore.setProviderId(providerId)
+            settingsStore.setModelId(modelId)
+            fetchModelsError = null
+            persistSession()
+            appendSystemMessage("ফ্রি প্রোভাইডার ও মডেল পরিবর্তন হয়েছে: $label\nএখন আবার মেসেজ পাঠান বা কথা বলুন।")
         }
     }
 
@@ -749,6 +773,10 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
             val provider = BuiltInProviders.byId(providerId, customProviders, ollamaUrl) ?: return@launch
             val key = apiKeysMap[providerId]?.firstOrNull().orEmpty()
             if (provider.requiresApiKey && key.isBlank()) {
+                val fallback = popularModelsForProvider(provider.id)
+                if (fallback.isNotEmpty() && settingsStore.fetchedModelsMap.first()[provider.id].isNullOrEmpty()) {
+                    settingsStore.saveFetchedModels(provider.id, fallback)
+                }
                 fetchModelsError = "আগে Settings-এ ${provider.name}-এর API key যোগ করুন।"
                 return@launch
             }
@@ -758,7 +786,14 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
                 val list = ModelFetcher.fetchModels(provider, key)
                 settingsStore.saveFetchedModels(provider.id, list)
             } catch (e: Exception) {
-                fetchModelsError = "Model fetch ব্যর্থ: ${e.message}"
+                val fallback = popularModelsForProvider(provider.id)
+                if (fallback.isNotEmpty() && settingsStore.fetchedModelsMap.first()[provider.id].isNullOrEmpty()) {
+                    settingsStore.saveFetchedModels(provider.id, fallback)
+                }
+                fetchModelsError = when (e) {
+                    is ApiLimitException -> parseProviderErrorMessage(e.code, e.body)
+                    else -> "Model fetch ব্যর্থ: ${e.message ?: "Unknown error"}"
+                }
             } finally {
                 fetchingModels = false
             }
@@ -1012,6 +1047,8 @@ fun ChatDetailScreen(
     LaunchedEffect(sessionId) {
         vm.loadSession(sessionId)
     }
+    var programmaticScrollActive by remember { mutableStateOf(false) }
+
     val isAtBottomLevel by remember {
         derivedStateOf {
             val info = listState.layoutInfo
@@ -1021,7 +1058,7 @@ fun ChatDetailScreen(
                 val lastItem = info.visibleItemsInfo.lastOrNull()
                 if (lastItem == null) false
                 else lastItem.index == total - 1 &&
-                    (lastItem.offset + lastItem.size - info.viewportEndOffset) <= 120
+                    (lastItem.offset + lastItem.size - info.viewportEndOffset) <= 150
             }
         }
     }
@@ -1032,44 +1069,98 @@ fun ChatDetailScreen(
             total > 0 && !isAtBottomLevel
         }
     }
-    LaunchedEffect(isAtBottomLevel, listState.isScrollInProgress) {
-        if (!isAtBottomLevel) {
-            autoScrollLockedOn = false
-        } else if (!listState.isScrollInProgress) {
-            autoScrollLockedOn = true
+    val chatScrollNestedConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput) {
+                    if (available.y > 4f) {
+                        // User swiped down to read older messages above -> unlock auto-scroll immediately
+                        autoScrollLockedOn = false
+                    } else if (available.y < -4f && isAtBottomLevel) {
+                        // User scrolled down into the bottom level -> re-engage auto-scroll
+                        autoScrollLockedOn = true
+                    }
+                }
+                return Offset.Zero
+            }
         }
     }
+    LaunchedEffect(listState) {
+        snapshotFlow { Triple(listState.isScrollInProgress, isAtBottomLevel, programmaticScrollActive) }
+            .collect { (scrolling, atBottom, programmatic) ->
+                if (scrolling && !programmatic && !atBottom) {
+                    autoScrollLockedOn = false
+                } else if (!scrolling && atBottom) {
+                    autoScrollLockedOn = true
+                }
+            }
+    }
+
+    suspend fun scrollFeedToBottom(animateFirst: Boolean = false) {
+        val total = vm.feed.size + (if (vm.streamingPreview != null) 1 else 0)
+        if (total <= 0) return
+        programmaticScrollActive = true
+        try {
+            if (animateFirst) {
+                listState.animateScrollToItem(total - 1)
+            } else {
+                listState.scrollToItem(total - 1)
+            }
+            listState.scrollBy(100_000f)
+            withFrameNanos { }
+            delay(32)
+            if (autoScrollLockedOn) {
+                val latestTotal = vm.feed.size + (if (vm.streamingPreview != null) 1 else 0)
+                if (latestTotal > 0) {
+                    listState.scrollToItem(latestTotal - 1)
+                    listState.scrollBy(100_000f)
+                }
+            }
+        } finally {
+            programmaticScrollActive = false
+        }
+    }
+
     LaunchedEffect(vm.currentSession?.id, vm.feed.size) {
         val loadedId = vm.currentSession?.id ?: return@LaunchedEffect
         val total = vm.feed.size + (if (vm.streamingPreview != null) 1 else 0)
         if (loadedId == sessionId && total > 0 && scrolledInitialSessionId != loadedId) {
             scrolledInitialSessionId = loadedId
             autoScrollLockedOn = true
-            listState.scrollToItem(total - 1)
+            scrollFeedToBottom()
         }
     }
     LaunchedEffect(selectedBottomTab) {
         if (selectedBottomTab == 0 && autoScrollLockedOn) {
-            val total = vm.feed.size + (if (vm.streamingPreview != null) 1 else 0)
-            if (total > 0) {
-                listState.scrollToItem(total - 1)
-            }
+            scrollFeedToBottom()
         }
     }
+
+    val lastFeedItem = vm.feed.lastOrNull()
+    val lastActivityOutputLen = lastFeedItem?.safeActivities()?.lastOrNull()?.output?.length ?: 0
+    val streamPreview = vm.streamingPreview
     LaunchedEffect(
         vm.feed.size,
-        vm.streamingPreview != null,
-        vm.streamingPreview?.answerText?.length?.div(180),
-        vm.pendingQuestion?.id
+        streamPreview?.timestamp,
+        streamPreview?.thinkingText?.length?.div(32),
+        streamPreview?.answerText?.length?.div(32),
+        streamPreview?.liveCodePreview?.length?.div(40),
+        streamPreview?.activeToolName,
+        lastFeedItem?.timestamp,
+        lastFeedItem?.text?.length?.div(40),
+        lastActivityOutputLen / 60,
+        vm.pendingQuestion?.id,
+        vm.pendingApproval?.id,
+        vm.busy
     ) {
         val total = vm.feed.size + (if (vm.streamingPreview != null) 1 else 0)
         if (total <= 0) return@LaunchedEffect
         val userJustSent = vm.feed.lastOrNull()?.kind == FeedKind.USER
         if (userJustSent) {
             autoScrollLockedOn = true
-            listState.scrollToItem(total - 1)
-        } else if (autoScrollLockedOn && isAtBottomLevel) {
-            listState.scrollToItem(total - 1)
+            scrollFeedToBottom()
+        } else if (autoScrollLockedOn) {
+            scrollFeedToBottom()
         }
     }
 
@@ -1395,6 +1486,19 @@ fun ChatDetailScreen(
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
 
+                        val memForTokens = vm.agentMemory
+                        val promptTokens = memForTokens?.promptTokensUsed ?: 0L
+                        val completionTokens = memForTokens?.completionTokensUsed ?: 0L
+                        val totalTokens = (memForTokens?.totalTokensUsed ?: 0L).let {
+                            if (it > 0L) it else (promptTokens + completionTokens)
+                        }
+                        SessionTokenUsageBar(
+                            promptTokens = promptTokens,
+                            completionTokens = completionTokens,
+                            totalTokens = totalTokens,
+                            modelLabel = displayModel
+                        )
+
                         AnimatedVisibility(
                             visible = vm.todos.isNotEmpty(),
                             enter = fadeIn(tween(180)) + expandVertically(),
@@ -1469,6 +1573,7 @@ fun ChatDetailScreen(
                                 state = listState,
                                 modifier = Modifier
                                     .fillMaxSize()
+                                    .nestedScroll(chatScrollNestedConnection)
                                     .padding(horizontal = 12.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
                                 contentPadding = PaddingValues(vertical = 12.dp)
@@ -1479,7 +1584,12 @@ fun ChatDetailScreen(
                                 ) { _, item ->
                                     FeedMessageRow(
                                         item = item,
+                                        activeProviderId = activeProvider.id,
                                         onSelectQuickModel = { id, name -> vm.selectModelWithFeedback(id, name) },
+                                        onSwitchQuickProvider = { provId, modId, label ->
+                                            vm.switchProviderAndModelWithFeedback(provId, modId, label)
+                                        },
+                                        onOpenProviderPicker = { showProviderDialog = true },
                                         onInspectActivity = { ts ->
                                             inspectedActivityTimestamp = ts
                                             inspectedStepId = null
@@ -1518,10 +1628,7 @@ fun ChatDetailScreen(
                                         .clickable {
                                             autoScrollLockedOn = true
                                             coroutineScope.launch {
-                                                val total = vm.feed.size + (if (vm.streamingPreview != null) 1 else 0)
-                                                if (total > 0) {
-                                                    listState.animateScrollToItem(total - 1)
-                                                }
+                                                scrollFeedToBottom(animateFirst = true)
                                             }
                                         }
                                         .testTag("chat_scroll_to_bottom_button")
@@ -1692,6 +1799,18 @@ fun ChatDetailScreen(
     if (showModelDialog) {
         val fetchedModelsMap by vm.fetchedModelsMapFlow.collectAsState(initial = emptyMap())
         val activeModels = fetchedModelsMap[activeProvider.id].orEmpty()
+        val hasActiveKey = vm.apiKeysMap[activeProvider.id]?.isNotEmpty() == true
+        var autoFetchedForId by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(activeProvider.id, activeModels.isEmpty(), hasActiveKey) {
+            if (activeModels.isEmpty() &&
+                autoFetchedForId != activeProvider.id &&
+                !vm.fetchingModels &&
+                (!activeProvider.requiresApiKey || hasActiveKey)
+            ) {
+                autoFetchedForId = activeProvider.id
+                vm.fetchModels(activeProvider.id, customProviders)
+            }
+        }
         ModelPickerDialog(
             providerId = activeProvider.id,
             providerName = activeProvider.name,
@@ -1699,7 +1818,7 @@ fun ChatDetailScreen(
             selectedModelId = displayModel,
             isFetching = vm.fetchingModels,
             fetchError = vm.fetchModelsError,
-            hasApiKey = vm.apiKeysMap[activeProvider.id]?.isNotEmpty() == true,
+            hasApiKey = hasActiveKey,
             requiresApiKey = activeProvider.requiresApiKey,
             providerApiKeyUrl = activeProvider.resolvedApiKeyUrl(),
             isOllama = activeProvider.id == "ollama",
@@ -1930,15 +2049,27 @@ fun ChatDetailScreen(
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        vm.dismissApiLimitWarning()
-                        vm.refreshKeys()
-                        showModelDialog = true
-                    },
-                    modifier = Modifier.testTag("api_warning_switch_model_button")
-                ) {
-                    Text("মডেল পরিবর্তন")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            vm.dismissApiLimitWarning()
+                            vm.refreshKeys()
+                            showProviderDialog = true
+                        },
+                        modifier = Modifier.testTag("api_warning_switch_provider_button")
+                    ) {
+                        Text("প্রোভাইডার")
+                    }
+                    Button(
+                        onClick = {
+                            vm.dismissApiLimitWarning()
+                            vm.refreshKeys()
+                            showModelDialog = true
+                        },
+                        modifier = Modifier.testTag("api_warning_switch_model_button")
+                    ) {
+                        Text("মডেল পরিবর্তন")
+                    }
                 }
             },
             dismissButton = {
@@ -2052,7 +2183,10 @@ fun ChatDetailScreen(
 @Composable
 private fun FeedMessageRow(
     item: FeedItem,
+    activeProviderId: String,
     onSelectQuickModel: (String, String) -> Unit,
+    onSwitchQuickProvider: (String, String, String) -> Unit,
+    onOpenProviderPicker: () -> Unit,
     onInspectActivity: (Long) -> Unit,
     onOpenLinkRequest: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -2225,69 +2359,14 @@ private fun FeedMessageRow(
                     } else if (item.kind == FeedKind.ANSWER) {
                         val thinkingText = item.safeThinkingText()
                         if (thinkingText.isNotBlank()) {
-                            var thinkingExpanded by remember(item.timestamp) { mutableStateOf(false) }
-                            DisableSelection {
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f),
-                                    border = BorderStroke(
-                                        1.dp,
-                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(bottom = 10.dp)
-                                ) {
-                                    Column(modifier = Modifier.fillMaxWidth()) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .heightIn(min = 48.dp)
-                                                .clickable { thinkingExpanded = !thinkingExpanded }
-                                                .padding(horizontal = 10.dp, vertical = 8.dp)
-                                                .testTag("chat_thinking_toggle"),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.AutoAwesome,
-                                                contentDescription = "Thinking process",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                            Text(
-                                                text = "চিন্তাভাবনা (Thinking)",
-                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                                color = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            Icon(
-                                                imageVector = if (thinkingExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                                contentDescription = if (thinkingExpanded) "Collapse thinking" else "Expand thinking",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                        AnimatedVisibility(visible = thinkingExpanded) {
-                                            Column(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(start = 10.dp, end = 10.dp, bottom = 10.dp)
-                                            ) {
-                                                HorizontalDivider(
-                                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                                                    modifier = Modifier.padding(bottom = 8.dp)
-                                                )
-                                                Text(
-                                                    text = thinkingText,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            AgentThinkingShellCard(
+                                thinkingText = thinkingText,
+                                isStreaming = false,
+                                isThinkingActive = false,
+                                initiallyExpanded = false,
+                                keyHint = item.timestamp,
+                                modifier = Modifier.padding(bottom = 10.dp)
+                            )
                         }
                         SelectionContainer {
                             FormattedMessageContent(
@@ -2344,6 +2423,14 @@ private fun FeedMessageRow(
                             item.text.startsWith("Provider Error") ||
                             item.text.startsWith("Authentication Error") ||
                             item.text.startsWith("Insufficient Balance") ||
+                            item.text.startsWith("অ্যাক্সেস অনুমতি নেই") ||
+                            item.text.startsWith("রেট লিমিট") ||
+                            item.text.startsWith("মডেল সীমাবদ্ধতা") ||
+                            item.text.startsWith("সার্ভার থেকে উত্তর") ||
+                            item.text.startsWith("API Key") ||
+                            item.text.startsWith("Settings-এ") ||
+                            item.text.startsWith("BA UNLIMITED লক") ||
+                            item.text.startsWith("অনুরোধ প্রসেস") ||
                             item.text.startsWith("Ollama সার্ভার") ||
                             item.text.startsWith("অনুমোদন দেওয়া হয়নি") ||
                             item.text.startsWith("উত্তর পাওয়া যায়নি") ||
@@ -2382,7 +2469,25 @@ private fun FeedMessageRow(
                         }
                     }
 
-                    if (item.kind == FeedKind.SYSTEM && item.text.contains("সমাধান:")) {
+                    val showQuickRecovery = item.kind == FeedKind.SYSTEM && (
+                        item.text.contains("সমাধান:") ||
+                            item.text.contains("Key ছাড়াই ফ্রি") ||
+                            item.text.contains("(401)") ||
+                            item.text.contains("(402)") ||
+                            item.text.contains("(403)") ||
+                            item.text.contains("(429)") ||
+                            item.text.contains("API Key")
+                        )
+                    if (showQuickRecovery) {
+                        val isAuthOrBalanceOrOllama = activeProviderId == "ollama" ||
+                            item.text.contains("401") ||
+                            item.text.contains("402") ||
+                            item.text.contains("403") ||
+                            item.text.contains("API Key")
+                        val quickFixModels = remember(activeProviderId, isAuthOrBalanceOrOllama) {
+                            if (isAuthOrBalanceOrOllama) emptyList()
+                            else popularModelsForProvider(activeProviderId).take(3)
+                        }
                         DisableSelection {
                             Column {
                                 Spacer(modifier = Modifier.height(10.dp))
@@ -2397,7 +2502,7 @@ private fun FeedMessageRow(
                                         modifier = Modifier.size(15.dp)
                                     )
                                     Text(
-                                        text = "এক ট্যাপে কার্যকরী ফ্রি মডেল সিলেক্ট করুন:",
+                                        text = "এক ট্যাপে চালু ফ্রি প্রোভাইডার বা মডেল বেছে নিন:",
                                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                         color = MaterialTheme.colorScheme.primary
                                     )
@@ -2407,11 +2512,51 @@ private fun FeedMessageRow(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    POPULAR_FREE_MODELS.take(4).forEach { pop ->
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        modifier = Modifier
+                                            .heightIn(min = 36.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { onOpenProviderPicker() }
+                                            .testTag("feed_quick_switch_provider_chip")
+                                    ) {
+                                        Text(
+                                            text = "সব প্রোভাইডার",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+                                        )
+                                    }
+                                    listOf(
+                                        Triple("free_ai", "auto-coding", "Free.ai (Auto Coding)"),
+                                        Triple("kilo", "nvidia/nemotron-3.5-lightning:free", "Kilo (Nemotron Free)"),
+                                        Triple("ovhcloud", "gemma-4-26b-a4b", "OVHcloud (Gemma 4 Free)"),
+                                        Triple("llm7", "gpt-oss:20b", "LLM7 (GPT-OSS Free)")
+                                    ).filter { it.first != activeProviderId }.forEach { (pId, mId, chipLabel) ->
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                                            modifier = Modifier
+                                                .heightIn(min = 36.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { onSwitchQuickProvider(pId, mId, chipLabel) }
+                                                .testTag("feed_quick_switch_${pId}_chip")
+                                        ) {
+                                            Text(
+                                                text = chipLabel,
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+                                            )
+                                        }
+                                    }
+                                    quickFixModels.forEach { pop ->
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
                                             color = MaterialTheme.colorScheme.primaryContainer,
                                             modifier = Modifier
+                                                .heightIn(min = 36.dp)
                                                 .clip(RoundedCornerShape(8.dp))
                                                 .clickable { onSelectQuickModel(pop.id, pop.name) }
                                         ) {
@@ -2419,7 +2564,7 @@ private fun FeedMessageRow(
                                                 text = pop.name,
                                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
                                             )
                                         }
                                     }
@@ -4036,7 +4181,11 @@ private fun StreamingBubbleRow(
                     answerText = preview.answerText,
                     thinkingText = preview.thinkingText,
                     stepLabel = preview.stepLabel,
-                    textColor = MaterialTheme.colorScheme.onSurface
+                    textColor = MaterialTheme.colorScheme.onSurface,
+                    activeToolName = preview.activeToolName,
+                    liveToolTarget = preview.liveToolTarget,
+                    liveCodePreview = preview.liveCodePreview,
+                    isWritingCode = preview.isWritingCode
                 )
             }
         }
@@ -4609,6 +4758,119 @@ private fun TopTodoProgressBar(
                 trackColor = MaterialTheme.colorScheme.surfaceVariant
             )
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SessionTokenUsageBar(
+    promptTokens: Long,
+    completionTokens: Long,
+    totalTokens: Long,
+    modelLabel: String
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 5.dp)
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable { expanded = !expanded }
+            .animateContentSize()
+            .testTag("chat_token_usage_bar")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.DataUsage,
+                            contentDescription = "Session Token Usage",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = "প্রজেক্ট টোকেন: ${formatCompactTokens(totalTokens)}",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                    modifier = Modifier.weight(1f, fill = false)
+                ) {
+                    Text(
+                        text = modelLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = "Toggle token breakdown",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(top = 8.dp)
+                ) {
+                    TokenStatPill(label = "Input", value = formatExactTokens(promptTokens))
+                    TokenStatPill(label = "Output", value = formatExactTokens(completionTokens))
+                    TokenStatPill(label = "Total", value = formatExactTokens(totalTokens), highlight = true)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TokenStatPill(
+    label: String,
+    value: String,
+    highlight: Boolean = false
+) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = if (highlight) MaterialTheme.colorScheme.primaryContainer
+        else MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Text(
+            text = "$label: $value",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = if (highlight) FontWeight.Bold else FontWeight.Medium
+            ),
+            color = if (highlight) MaterialTheme.colorScheme.onPrimaryContainer
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
     }
 }
 

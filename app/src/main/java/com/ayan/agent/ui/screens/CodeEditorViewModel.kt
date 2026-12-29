@@ -38,6 +38,10 @@ data class EditorFile(
 
 data class SearchHit(val file: EditorFile, val lineNo: Int, val line: String)
 
+enum class EditorSidebarTab { EXPLORER, SEARCH }
+
+enum class EditorPage { CODE, SEARCH, TERMINAL }
+
 private val LAZY_HEAVY_DIRS = hashSetOf(
     ".git", "node_modules", "vendor", ".gradle", "build", ".dart_tool",
     ".idea", "__pycache__", ".venv", "venv", ".next", "dist", "target", ".cxx", ".kotlin"
@@ -61,6 +65,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     val files = mutableStateListOf<EditorFile>()
     val openTabs = mutableStateListOf<EditorFile>()
     val searchHits = mutableStateListOf<SearchHit>()
+    val contextSearchHits = mutableStateListOf<ContextSearchHit>()
 
     val expandedFolders = mutableStateMapOf<String, Boolean>()
     val dirtyFileIds = mutableStateMapOf<String, Boolean>()
@@ -82,6 +87,37 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     val themeModeFlow: Flow<String> = store.themeMode
     var wordWrap by mutableStateOf(false)
     var fontSizeSp by mutableFloatStateOf(13.5f)
+    var smartIndent by mutableStateOf(true)
+    val tabSize: Int = 4
+    val encoding: String = "UTF-8"
+    val eol: String = "LF"
+
+    // VS Code IDE layout & panel states
+    var activePage by mutableStateOf(EditorPage.CODE)
+    var activeSidebarTab by mutableStateOf(EditorSidebarTab.EXPLORER)
+    var showSidebar by mutableStateOf(true)
+    var showTerminal by mutableStateOf(false)
+    var showCommandPalette by mutableStateOf(false)
+    var showFindBar by mutableStateOf(false)
+    var replaceExpanded by mutableStateOf(true)
+
+    // Unified Context Search & Replace state
+    var findQuery by mutableStateOf("")
+    var replaceQuery by mutableStateOf("")
+    var matchCase by mutableStateOf(false)
+    var wholeWord by mutableStateOf(false)
+    var useRegex by mutableStateOf(false)
+    var preserveCase by mutableStateOf(false)
+    var includeGlob by mutableStateOf("")
+    var excludeGlob by mutableStateOf("")
+    var lastSearchError by mutableStateOf<String?>(null)
+    var searchingWorkspace by mutableStateOf(false)
+    var activeMatchIndex by mutableStateOf(-1)
+
+    // Auto-scroll request token: (1-based lineNo to monotonic sequence id)
+    private var scrollSeq = 0
+    var scrollToLineRequest by mutableStateOf<Pair<Int, Int>?>(null)
+        private set
 
     val terminalLines = mutableStateListOf<String>()
     var terminalBusy by mutableStateOf(false)
@@ -94,6 +130,66 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     val isCurrentDirty: Boolean
         get() = currentFile?.let { isFileDirty(it.id) } == true
+
+    val selectionLength: Int by derivedStateOf {
+        val sel = codeValue.selection
+        kotlin.math.abs(sel.end - sel.start)
+    }
+
+    val selectedText: String
+        get() {
+            val text = codeValue.text
+            val s = codeValue.selection.min.coerceIn(0, text.length)
+            val e = codeValue.selection.max.coerceIn(s, text.length)
+            return if (e > s) text.substring(s, e) else ""
+        }
+
+    fun currentSearchOptions(
+        query: String = findQuery,
+        mCase: Boolean = matchCase,
+        wWord: Boolean = wholeWord,
+        regex: Boolean = useRegex,
+        pCase: Boolean = preserveCase,
+        inc: String = includeGlob,
+        exc: String = excludeGlob
+    ): SearchOptions = SearchOptions(
+        query = query,
+        matchCase = mCase,
+        wholeWord = wWord,
+        useRegex = regex,
+        preserveCase = pCase,
+        includeGlob = inc,
+        excludeGlob = exc
+    )
+
+    val currentMatches: List<TextMatch> by derivedStateOf {
+        val q = findQuery
+        if (q.isEmpty() || currentFile == null) emptyList()
+        else CodeSearchEngine.findMatchesInText(
+            codeValue.text,
+            SearchOptions(
+                query = q,
+                matchCase = matchCase,
+                wholeWord = wholeWord,
+                useRegex = useRegex,
+                preserveCase = preserveCase
+            )
+        )
+    }
+
+    val activeMatchRange: IntRange? by derivedStateOf {
+        val matches = currentMatches
+        if (matches.isEmpty()) return@derivedStateOf null
+        val selMin = codeValue.selection.min
+        val selMax = codeValue.selection.max
+        matches.firstOrNull { it.start == selMin && it.endExclusive == selMax }?.range
+            ?: matches.getOrNull(activeMatchIndex)?.range
+    }
+
+    fun requestScrollToLine(lineNo: Int) {
+        scrollSeq++
+        scrollToLineRequest = lineNo.coerceAtLeast(1) to scrollSeq
+    }
 
     fun isFileDirty(fileId: String): Boolean = dirtyFileIds[fileId] == true
 
@@ -475,22 +571,86 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun openFile(file: EditorFile) {
         if (file.isDirectory) return
         viewModelScope.launch {
-            val existingBuf = textBuffers[file.id]
-            val loadedPair = if (existingBuf != null) {
-                existingBuf to false
-            } else {
-                val raw = readText(file)
-                val truncated = raw.length > MAX_EDITOR_FILE_CHARS
-                val text = if (truncated) raw.substring(0, MAX_EDITOR_FILE_CHARS) else raw
-                textBuffers[file.id] = text
-                savedSnapshots[file.id] = text
-                updateDirtyFlag(file.id)
-                text to truncated
-            }
+            val loadedPair = ensureFileLoaded(file)
             currentFile = file
             codeValue = TextFieldValue(text = loadedPair.first, selection = TextRange(0))
             if (openTabs.none { it.id == file.id }) openTabs.add(file)
+            activeMatchIndex = -1
             status = if (loadedPair.second) "${file.path} (large file clipped to 300KB)" else file.path
+        }
+    }
+
+    /**
+     * Race-free open + jump to exact line/column/selection range after the buffer finishes loading.
+     */
+    fun openFileAtLine(file: EditorFile, lineNo: Int, colNo: Int = 1, matchLength: Int = 0) {
+        if (file.isDirectory) return
+        viewModelScope.launch {
+            val loadedPair = ensureFileLoaded(file)
+            val text = loadedPair.first
+            currentFile = file
+            if (openTabs.none { it.id == file.id }) openTabs.add(file)
+            val targetLine = lineNo.coerceAtLeast(1)
+            var curLine = 1
+            var lineStart = 0
+            while (curLine < targetLine && lineStart < text.length) {
+                if (text[lineStart] == '\n') curLine++
+                lineStart++
+            }
+            val start = (lineStart + (colNo - 1).coerceAtLeast(0)).coerceIn(0, text.length)
+            val end = (start + matchLength.coerceAtLeast(0)).coerceIn(start, text.length)
+            codeValue = TextFieldValue(text = text, selection = TextRange(start, end))
+            activePage = EditorPage.CODE
+            requestScrollToLine(curLine)
+            status = "${file.name}:$curLine"
+        }
+    }
+
+    /**
+     * Race-free jump to a context search hit using exact document offsets when valid.
+     */
+    fun openFileAtMatch(hit: ContextSearchHit) {
+        if (hit.file.isDirectory) return
+        viewModelScope.launch {
+            val loadedPair = ensureFileLoaded(hit.file)
+            val text = loadedPair.first
+            currentFile = hit.file
+            if (openTabs.none { it.id == hit.file.id }) openTabs.add(hit.file)
+            val validOffsets = hit.docStartOffset in 0..text.length &&
+                hit.docEndOffset in hit.docStartOffset..text.length
+            val sel = if (validOffsets) {
+                TextRange(hit.docStartOffset, hit.docEndOffset)
+            } else {
+                var curLine = 1
+                var lineStart = 0
+                while (curLine < hit.lineNo && lineStart < text.length) {
+                    if (text[lineStart] == '\n') curLine++
+                    lineStart++
+                }
+                val start = (lineStart + (hit.colNo - 1).coerceAtLeast(0)).coerceIn(0, text.length)
+                val end = (start + hit.matchLength.coerceAtLeast(0)).coerceIn(start, text.length)
+                TextRange(start, end)
+            }
+            codeValue = TextFieldValue(text = text, selection = sel)
+            activeMatchIndex = currentMatches.indexOfFirst { it.start == sel.start }
+            activePage = EditorPage.CODE
+            requestScrollToLine(hit.lineNo)
+            status = "${hit.file.name}:${hit.lineNo}:${hit.colNo}"
+        }
+    }
+
+    private suspend fun ensureFileLoaded(file: EditorFile): Pair<String, Boolean> {
+        val existingBuf = textBuffers[file.id]
+        return if (existingBuf != null) {
+            existingBuf to false
+        } else {
+            val raw = readText(file)
+            val truncated = raw.length > MAX_EDITOR_FILE_CHARS
+            val text = if (truncated) raw.substring(0, MAX_EDITOR_FILE_CHARS) else raw
+            textBuffers[file.id] = text
+            savedSnapshots[file.id] = text
+            updateDirtyFlag(file.id)
+            text to truncated
         }
     }
 
@@ -512,10 +672,53 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun closeOtherTabs(keepFile: EditorFile) {
+        val toClose = openTabs.filter { it.id != keepFile.id }
+        toClose.forEach { file ->
+            openTabs.removeAll { it.id == file.id }
+            textBuffers.remove(file.id)
+            savedSnapshots.remove(file.id)
+            undoStacks.remove(file.id)
+            redoStacks.remove(file.id)
+            dirtyFileIds.remove(file.id)
+            lastUndoPushMs.remove(file.id)
+        }
+        if (currentFile?.id != keepFile.id) openFile(keepFile)
+        status = "Closed ${toClose.size} tabs"
+    }
+
+    fun closeAllTabs() {
+        openTabs.clear()
+        textBuffers.clear()
+        savedSnapshots.clear()
+        undoStacks.clear()
+        redoStacks.clear()
+        dirtyFileIds.clear()
+        lastUndoPushMs.clear()
+        currentFile = null
+        codeValue = TextFieldValue("")
+        status = "All tabs closed"
+    }
+
     fun onCodeChange(newValue: TextFieldValue, forceUndoSnapshot: Boolean = false) {
         val file = currentFile ?: return
         val oldText = codeValue.text
-        val newText = newValue.text
+        var effectiveValue = newValue
+        if (smartIndent && !forceUndoSnapshot && newValue.text != oldText) {
+            val smart = CodeSearchEngine.applySmartNewline(
+                oldText = oldText,
+                newText = newValue.text,
+                newCursorPos = newValue.selection.start,
+                indentUnit = "    "
+            )
+            if (smart != null) {
+                effectiveValue = TextFieldValue(
+                    text = smart.first,
+                    selection = TextRange(smart.second)
+                )
+            }
+        }
+        val newText = effectiveValue.text
         if (newText != oldText) {
             val stack = undoStacks.getOrPut(file.id) { ArrayDeque() }
             val now = System.currentTimeMillis()
@@ -535,17 +738,146 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             textBuffers[file.id] = newText
             updateDirtyFlag(file.id)
         }
-        codeValue = newValue
+        codeValue = effectiveValue
     }
 
     fun insertSnippet(snippet: String, cursorOffsetBack: Int = 0) {
         currentFile ?: return
         val text = codeValue.text
-        val start = codeValue.selection.start.coerceIn(0, text.length)
-        val end = codeValue.selection.end.coerceIn(start, text.length)
+        val start = codeValue.selection.min.coerceIn(0, text.length)
+        val end = codeValue.selection.max.coerceIn(start, text.length)
         val updated = text.substring(0, start) + snippet + text.substring(end)
         val newCursor = (start + snippet.length - cursorOffsetBack).coerceIn(0, updated.length)
         onCodeChange(TextFieldValue(updated, TextRange(newCursor)), forceUndoSnapshot = true)
+    }
+
+    // ---- Custom Copy / Cut / Paste / Select All / Editing Actions ----
+
+    /** Returns selected text, or the entire current line (with newline) if nothing is selected. */
+    fun getCopyOrLineText(): String {
+        val text = codeValue.text
+        if (text.isEmpty()) return ""
+        val sel = codeValue.selection
+        return if (!sel.collapsed) {
+            val s = sel.min.coerceIn(0, text.length)
+            val e = sel.max.coerceIn(s, text.length)
+            status = "Copied ${e - s} chars"
+            text.substring(s, e)
+        } else {
+            val bounds = CodeSearchEngine.currentLineBounds(text, sel.start)
+            val lineEnd = if (bounds.isEmpty()) bounds.first else bounds.last + 1
+            val line = text.substring(bounds.first, lineEnd)
+            status = "Copied line"
+            line + "\n"
+        }
+    }
+
+    /** Cuts selected text (or current line when collapsed) and pushes an undo snapshot. */
+    fun cutSelectionOrLine(): String {
+        currentFile ?: return ""
+        val text = codeValue.text
+        if (text.isEmpty()) return ""
+        val sel = codeValue.selection
+        return if (!sel.collapsed) {
+            val s = sel.min.coerceIn(0, text.length)
+            val e = sel.max.coerceIn(s, text.length)
+            val cut = text.substring(s, e)
+            val updated = text.substring(0, s) + text.substring(e)
+            onCodeChange(TextFieldValue(updated, TextRange(s)), forceUndoSnapshot = true)
+            status = "Cut ${cut.length} chars"
+            cut
+        } else {
+            val bounds = CodeSearchEngine.currentLineBounds(text, sel.start)
+            val lineEnd = if (bounds.isEmpty()) bounds.first else bounds.last + 1
+            val cut = text.substring(bounds.first, lineEnd) + "\n"
+            val removeEnd = if (lineEnd < text.length && text[lineEnd] == '\n') lineEnd + 1 else lineEnd
+            val removeStart = if (removeEnd == text.length && bounds.first > 0 && text[bounds.first - 1] == '\n') {
+                bounds.first - 1
+            } else bounds.first
+            val updated = text.substring(0, removeStart) + text.substring(removeEnd)
+            val newCursor = removeStart.coerceIn(0, updated.length)
+            onCodeChange(TextFieldValue(updated, TextRange(newCursor)), forceUndoSnapshot = true)
+            status = "Cut line"
+            cut
+        }
+    }
+
+    fun pasteText(clipText: String) {
+        currentFile ?: return
+        if (clipText.isEmpty()) {
+            status = "Clipboard is empty"
+            return
+        }
+        val text = codeValue.text
+        val s = codeValue.selection.min.coerceIn(0, text.length)
+        val e = codeValue.selection.max.coerceIn(s, text.length)
+        val updated = text.substring(0, s) + clipText + text.substring(e)
+        onCodeChange(TextFieldValue(updated, TextRange(s + clipText.length)), forceUndoSnapshot = true)
+        status = "Pasted ${clipText.length} chars"
+    }
+
+    fun selectAll() {
+        val len = codeValue.text.length
+        codeValue = codeValue.copy(selection = TextRange(0, len))
+        status = "Selected all ($len chars)"
+    }
+
+    fun duplicateSelectionOrLine() {
+        currentFile ?: return
+        val sel = codeValue.selection
+        val (updated, newSel) = CodeSearchEngine.duplicateSelectionOrLine(codeValue.text, sel.min, sel.max)
+        onCodeChange(TextFieldValue(updated, newSel), forceUndoSnapshot = true)
+        status = if (sel.collapsed) "Duplicated line" else "Duplicated selection"
+    }
+
+    fun toggleLineComment() {
+        val file = currentFile ?: return
+        val sel = codeValue.selection
+        val (updated, newSel) = CodeSearchEngine.toggleLineComment(codeValue.text, sel.min, sel.max, file.name)
+        onCodeChange(TextFieldValue(updated, newSel), forceUndoSnapshot = true)
+        status = "Toggled comment"
+    }
+
+    fun indentSelection(outdent: Boolean) {
+        currentFile ?: return
+        val sel = codeValue.selection
+        val (updated, newSel) = CodeSearchEngine.indentOrOutdentSelection(
+            text = codeValue.text,
+            selStart = sel.min,
+            selEnd = sel.max,
+            outdent = outdent,
+            indentUnit = "    "
+        )
+        onCodeChange(TextFieldValue(updated, newSel), forceUndoSnapshot = true)
+        status = if (outdent) "Outdented" else "Indented"
+    }
+
+    fun prefillFindFromSelection(openReplace: Boolean = false) {
+        val sel = selectedText
+        if (sel.isNotEmpty() && !sel.contains('\n')) {
+            findQuery = sel
+            activeMatchIndex = -1
+        }
+        replaceExpanded = openReplace || replaceExpanded
+        showFindBar = true
+    }
+
+    fun openWorkspaceSearchFromSelection() {
+        val sel = selectedText
+        if (sel.isNotEmpty() && !sel.contains('\n')) {
+            findQuery = sel
+        }
+        activeSidebarTab = EditorSidebarTab.SEARCH
+        activePage = EditorPage.SEARCH
+        if (findQuery.isNotBlank()) {
+            searchWorkspace()
+        }
+    }
+
+    fun copyCurrentPath(): String {
+        val path = currentFile?.localPath ?: currentFile?.path.orEmpty()
+        if (path.isNotEmpty()) status = "Copied path"
+        return path
     }
 
     fun goToLine(lineNumber: Int) {
@@ -558,6 +890,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             index++
         }
         codeValue = codeValue.copy(selection = TextRange(index))
+        requestScrollToLine(currentLine)
         status = "Line $currentLine"
     }
 
@@ -801,190 +1134,330 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun findMatchesInCurrent(query: String, matchCase: Boolean, useRegex: Boolean): List<IntRange> {
+    fun findMatchesInCurrent(
+        query: String = findQuery,
+        matchCase: Boolean = this.matchCase,
+        useRegex: Boolean = this.useRegex,
+        wholeWord: Boolean = this.wholeWord
+    ): List<IntRange> {
         if (query.isEmpty() || currentFile == null) return emptyList()
-        val text = codeValue.text
-        if (text.isEmpty()) return emptyList()
-        return if (useRegex) {
-            val regex = runCatching {
-                Regex(query, if (matchCase) emptySet() else setOf(RegexOption.IGNORE_CASE))
-            }.getOrNull() ?: return emptyList()
-            regex.findAll(text).take(500).map { it.range }.toList()
-        } else {
-            val out = mutableListOf<IntRange>()
-            var idx = 0
-            while (idx <= text.length - query.length && out.size < 500) {
-                val found = text.indexOf(query, idx, ignoreCase = !matchCase)
-                if (found < 0) break
-                out.add(found until (found + query.length))
-                idx = found + query.length.coerceAtLeast(1)
-            }
-            out
+        val opts = SearchOptions(query = query, matchCase = matchCase, wholeWord = wholeWord, useRegex = useRegex)
+        val regexCheck = CodeSearchEngine.buildRegex(opts)
+        if (regexCheck.isFailure) {
+            lastSearchError = regexCheck.exceptionOrNull()?.message ?: "Invalid regex"
+            return emptyList()
         }
+        lastSearchError = null
+        return CodeSearchEngine.findMatchesInText(codeValue.text, opts, maxMatches = 1000).map { it.range }
     }
 
     fun stepMatchInCurrent(
-        query: String,
-        matchCase: Boolean,
-        useRegex: Boolean,
-        forward: Boolean
+        query: String = findQuery,
+        matchCase: Boolean = this.matchCase,
+        useRegex: Boolean = this.useRegex,
+        forward: Boolean,
+        wholeWord: Boolean = this.wholeWord
     ): Pair<Int, Int> {
-        val matches = findMatchesInCurrent(query, matchCase, useRegex)
+        val opts = SearchOptions(query = query, matchCase = matchCase, wholeWord = wholeWord, useRegex = useRegex)
+        val check = CodeSearchEngine.buildRegex(opts)
+        if (check.isFailure) {
+            lastSearchError = check.exceptionOrNull()?.message ?: "Invalid regex"
+            status = "Invalid regex"
+            return 0 to 0
+        }
+        lastSearchError = null
+        val matches = CodeSearchEngine.findMatchesInText(codeValue.text, opts, maxMatches = 1000)
         if (matches.isEmpty()) {
+            activeMatchIndex = -1
             status = "No match in ${currentFile?.name ?: "file"}"
             return 0 to 0
         }
-        val curPos = codeValue.selection.start
+        val curPos = codeValue.selection.min
         val chosenIdx = if (forward) {
-            val next = matches.indexOfFirst { it.first > curPos }
+            val next = matches.indexOfFirst { it.start > curPos }
             if (next >= 0) next else 0
         } else {
-            val prev = matches.indexOfLast { it.first < curPos }
+            val prev = matches.indexOfLast { it.start < curPos }
             if (prev >= 0) prev else matches.lastIndex
         }
-        val range = matches[chosenIdx]
-        codeValue = codeValue.copy(selection = TextRange(range.first, range.last + 1))
-        status = "Match ${chosenIdx + 1}/${matches.size}"
+        val chosen = matches[chosenIdx]
+        activeMatchIndex = chosenIdx
+        codeValue = codeValue.copy(selection = TextRange(chosen.start, chosen.endExclusive))
+        requestScrollToLine(chosen.lineNo)
+        status = "Match ${chosenIdx + 1}/${matches.size} (Ln ${chosen.lineNo})"
         return (chosenIdx + 1) to matches.size
     }
 
     fun replaceNextInCurrent(
-        find: String,
-        replace: String,
-        matchCase: Boolean,
-        useRegex: Boolean
+        find: String = findQuery,
+        replace: String = replaceQuery,
+        matchCase: Boolean = this.matchCase,
+        useRegex: Boolean = this.useRegex,
+        wholeWord: Boolean = this.wholeWord,
+        preserveCase: Boolean = this.preserveCase
     ): Boolean {
         if (find.isEmpty() || currentFile == null) return false
-        val matches = findMatchesInCurrent(find, matchCase, useRegex)
+        val opts = SearchOptions(
+            query = find,
+            matchCase = matchCase,
+            wholeWord = wholeWord,
+            useRegex = useRegex,
+            preserveCase = preserveCase
+        )
+        val check = CodeSearchEngine.buildRegex(opts)
+        if (check.isFailure) {
+            lastSearchError = check.exceptionOrNull()?.message ?: "Invalid regex"
+            status = "Invalid regex"
+            return false
+        }
+        lastSearchError = null
+        val matches = CodeSearchEngine.findMatchesInText(codeValue.text, opts, maxMatches = 1000)
         if (matches.isEmpty()) {
             status = "No match to replace"
             return false
         }
-        val curStart = codeValue.selection.start
-        val curEnd = codeValue.selection.end
-        val exactSelected = matches.firstOrNull { it.first == curStart && it.last + 1 == curEnd }
-        val target = exactSelected ?: matches.firstOrNull { it.first >= curStart } ?: matches.first()
-        val text = codeValue.text
-        val updated = text.substring(0, target.first) + replace + text.substring(target.last + 1)
-        val newCursor = target.first + replace.length
-        onCodeChange(TextFieldValue(updated, TextRange(newCursor)), forceUndoSnapshot = true)
+        val curStart = codeValue.selection.min
+        val curEnd = codeValue.selection.max
+        val exactSelected = matches.firstOrNull { it.start == curStart && it.endExclusive == curEnd }
+        val target = exactSelected ?: matches.firstOrNull { it.start >= curStart } ?: matches.first()
+        val (updated, insertedRange) = CodeSearchEngine.replaceSingle(
+            text = codeValue.text,
+            targetStart = target.start,
+            targetEndExclusive = target.endExclusive,
+            replacement = replace,
+            options = opts
+        )
+        onCodeChange(TextFieldValue(updated, TextRange(insertedRange.end)), forceUndoSnapshot = true)
+        requestScrollToLine(target.lineNo)
         status = "Replaced 1 occurrence"
         return true
     }
 
-    fun searchText(query: String, matchCase: Boolean, useRegex: Boolean) {
-        if (query.isBlank()) {
+    fun searchWorkspace() {
+        searchText(
+            query = findQuery,
+            matchCase = matchCase,
+            useRegex = useRegex,
+            wholeWord = wholeWord,
+            includeGlob = includeGlob,
+            excludeGlob = excludeGlob
+        )
+    }
+
+    fun searchText(
+        query: String,
+        matchCase: Boolean,
+        useRegex: Boolean,
+        wholeWord: Boolean = this.wholeWord,
+        includeGlob: String = this.includeGlob,
+        excludeGlob: String = this.excludeGlob
+    ) {
+        if (query.isEmpty()) {
             searchHits.clear()
+            contextSearchHits.clear()
+            lastSearchError = null
             return
         }
-        val filesSnapshot = files.toList()
-        val bufferSnapshot = textBuffers.toMap()
-        viewModelScope.launch {
-            val regex = if (useRegex) {
-                runCatching {
-                    Regex(query, if (matchCase) emptySet() else setOf(RegexOption.IGNORE_CASE))
-                }.getOrNull()
-            } else null
-            if (useRegex && regex == null) {
-                status = "Invalid regex"
-                return@launch
-            }
-            val hits = withContext(Dispatchers.Default) {
-                val collected = mutableListOf<SearchHit>()
-                for (file in filesSnapshot) {
-                    if (collected.size >= MAX_SEARCH_HITS) break
-                    if (file.localPath != null && File(file.localPath).length() > MAX_SEARCH_FILE_BYTES) continue
-                    val text = bufferSnapshot[file.id] ?: readText(file)
-                    if (text.isEmpty() || text.indexOf('\u0000') >= 0) continue
-                    var lineNo = 1
-                    var lineStart = 0
-                    val len = text.length
-                    while (lineStart <= len && collected.size < MAX_SEARCH_HITS) {
-                        val nl = text.indexOf('\n', lineStart)
-                        val lineEnd = if (nl == -1) len else nl
-                        val line = text.substring(lineStart, lineEnd)
-                        val matched = if (regex != null) {
-                            regex.containsMatchIn(line)
-                        } else {
-                            line.contains(query, ignoreCase = !matchCase)
-                        }
-                        if (matched) {
-                            collected.add(SearchHit(file, lineNo, line.trim()))
-                        }
-                        if (nl == -1) break
-                        lineStart = nl + 1
-                        lineNo++
-                    }
-                }
-                collected
-            }
-            searchHits.clear()
-            searchHits.addAll(hits)
-            status = "${hits.size} matches found"
-        }
-    }
-
-    fun replaceInCurrent(find: String, replace: String, matchCase: Boolean, useRegex: Boolean) {
-        if (find.isBlank() || currentFile == null) return
-        val regex = if (useRegex) {
-            runCatching {
-                Regex(find, if (matchCase) emptySet() else setOf(RegexOption.IGNORE_CASE))
-            }.getOrNull() ?: return
-        } else null
-        val updated = if (regex != null) {
-            codeValue.text.replace(regex, replace)
-        } else {
-            codeValue.text.replace(find, replace, ignoreCase = !matchCase)
-        }
-        if (updated != codeValue.text) {
-            onCodeChange(TextFieldValue(updated, TextRange(0)), forceUndoSnapshot = true)
-            status = "Replaced in ${currentFile?.name}"
-        }
-    }
-
-    fun replaceAll(find: String, replace: String, matchCase: Boolean, useRegex: Boolean) {
-        if (find.isBlank()) return
-        val regex = if (useRegex) {
-            runCatching {
-                Regex(find, if (matchCase) emptySet() else setOf(RegexOption.IGNORE_CASE))
-            }.getOrNull()
-        } else null
-        if (useRegex && regex == null) {
+        val opts = SearchOptions(
+            query = query,
+            matchCase = matchCase,
+            wholeWord = wholeWord,
+            useRegex = useRegex,
+            preserveCase = preserveCase,
+            includeGlob = includeGlob,
+            excludeGlob = excludeGlob
+        )
+        val regexCheck = CodeSearchEngine.buildRegex(opts)
+        if (regexCheck.isFailure) {
+            lastSearchError = regexCheck.exceptionOrNull()?.message ?: "Invalid regex"
             status = "Invalid regex"
             return
         }
+        lastSearchError = null
+        searchingWorkspace = true
         val filesSnapshot = files.toList()
         val bufferSnapshot = textBuffers.toMap()
         viewModelScope.launch {
-            val changedList = withContext(Dispatchers.Default) {
-                val results = mutableListOf<Pair<EditorFile, Pair<String, String>>>()
-                for (file in filesSnapshot) {
-                    if (file.localPath != null && File(file.localPath).length() > MAX_SEARCH_FILE_BYTES) continue
-                    val text = bufferSnapshot[file.id] ?: readText(file)
-                    if (text.indexOf('\u0000') >= 0) continue
-                    val updated = if (regex != null) {
-                        regex.replace(text, replace)
-                    } else {
-                        text.replace(find, replace, ignoreCase = !matchCase)
+            try {
+                val hits = withContext(Dispatchers.Default) {
+                    val collected = mutableListOf<ContextSearchHit>()
+                    for (file in filesSnapshot) {
+                        if (collected.size >= MAX_SEARCH_HITS) break
+                        if (!CodeSearchEngine.matchesGlobFilter(file.path, includeGlob, excludeGlob)) continue
+                        if (file.localPath != null && File(file.localPath).length() > MAX_SEARCH_FILE_BYTES) continue
+                        val text = bufferSnapshot[file.id] ?: readText(file)
+                        if (text.isEmpty() || text.indexOf('\u0000') >= 0) continue
+                        val remaining = MAX_SEARCH_HITS - collected.size
+                        collected.addAll(
+                            CodeSearchEngine.searchFileWithContext(file, text, opts, remaining)
+                        )
                     }
-                    if (updated != text) {
-                        writeText(file, updated)
-                        results.add(file to (text to updated))
-                    }
+                    collected
                 }
-                results
+                contextSearchHits.clear()
+                contextSearchHits.addAll(hits)
+                searchHits.clear()
+                searchHits.addAll(hits.map { SearchHit(it.file, it.lineNo, it.line) })
+                val fileCount = hits.map { it.file.id }.toSet().size
+                status = "${hits.size} matches in $fileCount files"
+            } finally {
+                searchingWorkspace = false
             }
-            for ((file, pair) in changedList) {
-                val (oldText, newText) = pair
+        }
+    }
+
+    fun clearWorkspaceSearch() {
+        contextSearchHits.clear()
+        searchHits.clear()
+        lastSearchError = null
+    }
+
+    fun replaceSingleHit(hit: ContextSearchHit, replacement: String = replaceQuery) {
+        val opts = currentSearchOptions()
+        val regexCheck = CodeSearchEngine.buildRegex(opts)
+        if (regexCheck.isFailure) {
+            lastSearchError = regexCheck.exceptionOrNull()?.message ?: "Invalid regex"
+            status = "Invalid regex"
+            return
+        }
+        lastSearchError = null
+        viewModelScope.launch {
+            val file = hit.file
+            val oldText = textBuffers[file.id] ?: readText(file)
+            if (oldText.isEmpty()) return@launch
+            if (hit.docStartOffset !in 0..oldText.length || hit.docEndOffset !in hit.docStartOffset..oldText.length) {
+                searchWorkspace()
+                return@launch
+            }
+            val (updated, newRange) = CodeSearchEngine.replaceSingle(
+                text = oldText,
+                targetStart = hit.docStartOffset,
+                targetEndExclusive = hit.docEndOffset,
+                replacement = replacement,
+                options = opts
+            )
+            if (updated != oldText) {
+                writeText(file, updated)
                 undoStacks.getOrPut(file.id) { ArrayDeque() }.addLast(oldText)
-                textBuffers[file.id] = newText
-                savedSnapshots[file.id] = newText
+                textBuffers[file.id] = updated
+                savedSnapshots[file.id] = updated
                 updateDirtyFlag(file.id)
                 if (currentFile?.id == file.id) {
-                    codeValue = TextFieldValue(newText, TextRange(0))
+                    codeValue = TextFieldValue(updated, newRange)
+                    requestScrollToLine(hit.lineNo)
                 }
+                status = "Replaced 1 in ${file.name}:${hit.lineNo}"
             }
-            status = "${changedList.size} files replaced"
+            searchWorkspace()
+        }
+    }
+
+    fun replaceInCurrent(
+        find: String = findQuery,
+        replace: String = replaceQuery,
+        matchCase: Boolean = this.matchCase,
+        useRegex: Boolean = this.useRegex,
+        wholeWord: Boolean = this.wholeWord,
+        preserveCase: Boolean = this.preserveCase
+    ) {
+        if (find.isEmpty() || currentFile == null) return
+        val opts = SearchOptions(
+            query = find,
+            matchCase = matchCase,
+            wholeWord = wholeWord,
+            useRegex = useRegex,
+            preserveCase = preserveCase
+        )
+        val regexCheck = CodeSearchEngine.buildRegex(opts)
+        if (regexCheck.isFailure) {
+            lastSearchError = regexCheck.exceptionOrNull()?.message ?: "Invalid regex"
+            status = "Invalid regex"
+            return
+        }
+        lastSearchError = null
+        val (updated, count) = CodeSearchEngine.replaceAllInText(codeValue.text, replace, opts)
+        if (count > 0 && updated != codeValue.text) {
+            onCodeChange(
+                TextFieldValue(updated, TextRange(codeValue.selection.start.coerceIn(0, updated.length))),
+                forceUndoSnapshot = true
+            )
+            status = "Replaced $count in ${currentFile?.name}"
+        } else {
+            status = "No match to replace"
+        }
+    }
+
+    fun replaceAll(
+        find: String = findQuery,
+        replace: String = replaceQuery,
+        matchCase: Boolean = this.matchCase,
+        useRegex: Boolean = this.useRegex,
+        wholeWord: Boolean = this.wholeWord,
+        preserveCase: Boolean = this.preserveCase,
+        includeGlob: String = this.includeGlob,
+        excludeGlob: String = this.excludeGlob
+    ) {
+        if (find.isEmpty()) return
+        val opts = SearchOptions(
+            query = find,
+            matchCase = matchCase,
+            wholeWord = wholeWord,
+            useRegex = useRegex,
+            preserveCase = preserveCase,
+            includeGlob = includeGlob,
+            excludeGlob = excludeGlob
+        )
+        val regexCheck = CodeSearchEngine.buildRegex(opts)
+        if (regexCheck.isFailure) {
+            lastSearchError = regexCheck.exceptionOrNull()?.message ?: "Invalid regex"
+            status = "Invalid regex"
+            return
+        }
+        lastSearchError = null
+        val filesSnapshot = files.toList()
+        val bufferSnapshot = textBuffers.toMap()
+        searchingWorkspace = true
+        viewModelScope.launch {
+            try {
+                val (changedList, totalReplacements) = withContext(Dispatchers.Default) {
+                    val results = mutableListOf<Pair<EditorFile, Pair<String, String>>>()
+                    var totalCount = 0
+                    for (file in filesSnapshot) {
+                        if (!CodeSearchEngine.matchesGlobFilter(file.path, includeGlob, excludeGlob)) continue
+                        if (file.localPath != null && File(file.localPath).length() > MAX_SEARCH_FILE_BYTES) continue
+                        val text = bufferSnapshot[file.id] ?: readText(file)
+                        if (text.isEmpty() || text.indexOf('\u0000') >= 0) continue
+                        val (updated, count) = CodeSearchEngine.replaceAllInText(text, replace, opts)
+                        if (count > 0 && updated != text) {
+                            writeText(file, updated)
+                            results.add(file to (text to updated))
+                            totalCount += count
+                        }
+                    }
+                    results to totalCount
+                }
+                for ((file, pair) in changedList) {
+                    val (oldText, newText) = pair
+                    undoStacks.getOrPut(file.id) { ArrayDeque() }.addLast(oldText)
+                    textBuffers[file.id] = newText
+                    savedSnapshots[file.id] = newText
+                    updateDirtyFlag(file.id)
+                    if (currentFile?.id == file.id) {
+                        val safeCursor = codeValue.selection.start.coerceIn(0, newText.length)
+                        codeValue = TextFieldValue(newText, TextRange(safeCursor))
+                    }
+                }
+                status = if (totalReplacements > 0) {
+                    "Replaced $totalReplacements across ${changedList.size} files"
+                } else {
+                    "No matches replaced"
+                }
+                if (contextSearchHits.isNotEmpty() || activeSidebarTab == EditorSidebarTab.SEARCH) {
+                    searchWorkspace()
+                }
+            } finally {
+                searchingWorkspace = false
+            }
         }
     }
 

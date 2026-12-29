@@ -33,7 +33,10 @@ data class CodePalette(
     val string: Color,
     val number: Color,
     val comment: Color,
-    val annotation: Color
+    val annotation: Color,
+    val findHighlightBg: Color = Color(0x66FBBF24),
+    val activeFindBg: Color = Color(0xCCF97316),
+    val activeLineAccent: Color = Color(0xFF007ACC)
 )
 
 /** Builds the editor palette directly from the Phone & Settings MaterialTheme colorScheme. */
@@ -64,7 +67,10 @@ fun codePaletteFromTheme(colorScheme: ColorScheme, isDark: Boolean): CodePalette
             string = Color(0xFFCE9178),
             number = Color(0xFFB5CEA8),
             comment = Color(0xFF6A9955),
-            annotation = colorScheme.primary
+            annotation = colorScheme.primary,
+            findHighlightBg = Color(0x55FBBF24),
+            activeFindBg = Color(0xBBF97316),
+            activeLineAccent = colorScheme.primary
         )
     } else {
         CodePalette(
@@ -88,7 +94,10 @@ fun codePaletteFromTheme(colorScheme: ColorScheme, isDark: Boolean): CodePalette
             string = Color(0xFFB91C1C),
             number = Color(0xFF047857),
             comment = Color(0xFF15803D),
-            annotation = colorScheme.primary
+            annotation = colorScheme.primary,
+            findHighlightBg = Color(0x55FDE047),
+            activeFindBg = Color(0xBBFB923C),
+            activeLineAccent = colorScheme.primary
         )
     }
 }
@@ -208,28 +217,41 @@ fun detectLanguageLabel(fileName: String): String =
         "kt", "kts" -> "Kotlin"
         "java" -> "Java"
         "py" -> "Python"
-        "js", "mjs" -> "JavaScript"
+        "js", "mjs", "cjs" -> "JavaScript"
         "ts", "tsx" -> "TypeScript"
         "jsx" -> "JSX"
         "html", "htm" -> "HTML"
-        "css", "scss" -> "CSS"
-        "json" -> "JSON"
-        "xml" -> "XML"
-        "md" -> "Markdown"
+        "css", "scss", "sass" -> "CSS"
+        "json", "jsonc" -> "JSON"
+        "xml", "svg" -> "XML"
+        "md", "markdown" -> "Markdown"
         "sh", "bash", "zsh" -> "Shell"
         "php" -> "PHP"
         "yml", "yaml" -> "YAML"
+        "toml", "ini", "env", "properties" -> "Config"
         "gradle" -> "Gradle"
+        "c", "h" -> "C"
+        "cpp", "cc", "cxx", "hpp" -> "C++"
+        "go" -> "Go"
+        "rs" -> "Rust"
+        "sql" -> "SQL"
+        "dart" -> "Dart"
+        "swift" -> "Swift"
+        "rb" -> "Ruby"
+        "lua" -> "Lua"
+        "smali" -> "Smali"
         else -> "Plain Text"
     }
 
 /**
  * Live VS Code-style VisualTransformation with in-memory result caching,
- * pre-allocated SpanStyles, and strict budget-phone character cap so cursor moves stay responsive.
+ * pre-allocated SpanStyles, live Find match highlights, and strict budget-phone char cap.
  */
 class CodeSyntaxVisualTransformation(
     private val palette: CodePalette,
-    private val fileExtension: String
+    private val fileExtension: String,
+    private val highlightRanges: List<IntRange> = emptyList(),
+    private val activeHighlightRange: IntRange? = null
 ) : VisualTransformation {
 
     private var cachedRaw: String? = null
@@ -242,14 +264,53 @@ class CodeSyntaxVisualTransformation(
         if (cached != null && cachedRaw == raw) {
             return TransformedText(cached, OffsetMapping.Identity)
         }
-        val highlighted = if (raw.length > LIVE_TRANSFORM_CHAR_CAP) {
+        val base = if (raw.length > LIVE_TRANSFORM_CHAR_CAP) {
             AnnotatedString(raw)
         } else {
             highlightCodeAnnotatedWithStyles(raw, styleSet, fileExtension)
         }
+        val highlighted = if (highlightRanges.isEmpty() && activeHighlightRange == null) {
+            base
+        } else {
+            applySearchHighlights(base, raw.length, highlightRanges, activeHighlightRange, palette)
+        }
         cachedRaw = raw
         cachedTransformed = highlighted
         return TransformedText(highlighted, OffsetMapping.Identity)
+    }
+}
+
+private fun applySearchHighlights(
+    base: AnnotatedString,
+    len: Int,
+    ranges: List<IntRange>,
+    activeRange: IntRange?,
+    palette: CodePalette
+): AnnotatedString = buildAnnotatedString {
+    append(base)
+    val matchStyle = SpanStyle(background = palette.findHighlightBg)
+    val activeStyle = SpanStyle(
+        background = palette.activeFindBg,
+        color = Color(0xFFFFFFFF),
+        fontWeight = FontWeight.SemiBold
+    )
+    var applied = 0
+    for (r in ranges) {
+        if (applied >= 400) break
+        val s = r.first.coerceIn(0, len)
+        val e = (r.last + 1).coerceIn(s, len)
+        if (e > s) {
+            val isActive = activeRange != null && activeRange.first == r.first && activeRange.last == r.last
+            addStyle(if (isActive) activeStyle else matchStyle, s, e)
+            applied++
+        }
+    }
+    if (activeRange != null) {
+        val s = activeRange.first.coerceIn(0, len)
+        val e = (activeRange.last + 1).coerceIn(s, len)
+        if (e > s && ranges.none { it.first == activeRange.first && it.last == activeRange.last }) {
+            addStyle(activeStyle, s, e)
+        }
     }
 }
 

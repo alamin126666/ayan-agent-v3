@@ -571,24 +571,40 @@ object ClaudeCodeSkills {
     fun matchSkillsForPrompt(
         prompt: String,
         allSkills: List<ClaudeSkill>,
-        maxMatched: Int = 3
+        maxMatched: Int = 8
     ): List<ClaudeSkill> {
         val clean = prompt.trim().lowercase(Locale.US)
         if (clean.isEmpty()) return emptyList()
+        val promptWords = clean.split(Regex("[\\s,.;:!?()\\[\\]{}/\"'`]+"))
+            .filter { it.length >= 3 }
+            .distinct()
 
         val scored = allSkills.mapNotNull { skill ->
             var score = 0
-            if (clean.contains(skill.id.lowercase(Locale.US)) || clean.contains(skill.name.lowercase(Locale.US))) {
-                score += 10
+            val sid = skill.id.lowercase(Locale.US)
+            val sname = skill.name.lowercase(Locale.US)
+            val ssum = skill.summary.lowercase(Locale.US)
+            val scat = skill.category.lowercase(Locale.US)
+
+            if (clean.contains(sid) || clean.contains(sname)) {
+                score += 12
             }
             if (skill.source != "built-in") {
-                score += 3
+                score += 2
+            }
+            if (skill.source == "NousResearch/hermes-agent" || skill.source == "anomalyco/opencode") {
+                score += 2
             }
             for (trig in skill.triggers) {
                 val t = trig.lowercase(Locale.US)
                 if (t.isNotBlank() && clean.contains(t)) {
-                    score += if (t.length >= 5) 4 else 2
+                    score += if (t.length >= 5) 5 else 3
                 }
+            }
+            for (w in promptWords) {
+                if (sid.contains(w)) score += 3
+                if (ssum.contains(w)) score += 1
+                if (scat.contains(w)) score += 2
             }
             if (score > 0) skill to score else null
         }.sortedByDescending { it.second }
@@ -903,7 +919,7 @@ object ClaudeCodeSkills {
      * Full `SKILL.md` and companion scripts/docs are loaded on demand via `read_skill`.
      */
     fun buildAllSkillsMemoryDigest(allSkills: List<ClaudeSkill>): String = buildString {
-        appendLine("Tip: ${allSkills.size} skills installed (Built-in + Anthropics + Open-Source GitHub). Call `read_skill(skill_name)` before executing specialized tasks to load full SKILL.md & companion scripts.")
+        appendLine("Tip: ${allSkills.size} skills installed (Built-in + Anthropics + NousResearch/hermes-agent + anomalyco/opencode + Open-Source GitHub). Call `read_skills(skill_names=[...])` (or `read_skill(skill_names=[...])`) to batch-read multiple candidate SKILL.md docs in ONE call, evaluate all of them, and apply ONLY the skills truly needed for the task.")
         val coreAndWorkspace = allSkills.filter {
             it.source == "built-in" || it.source == "anthropics/skills" || it.category == "Workspace Skill"
         }
@@ -917,13 +933,13 @@ object ClaudeCodeSkills {
             it.source != "built-in" && it.source != "anthropics/skills" && it.category != "Workspace Skill"
         }
         if (githubCatalog.isNotEmpty()) {
-            appendLine("\nOpen-Source GitHub Skills Catalog (${githubCatalog.size} skills — readable anytime via `read_skill(id)`):")
+            appendLine("\nOpen-Source GitHub Skills Catalog (${githubCatalog.size} skills — batch-readable anytime via `read_skills(skill_names=[...])`):")
             githubCatalog.groupBy { it.category }.forEach { (cat, list) ->
                 val ids = list.joinToString(", ") { it.id }
                 appendLine("- **$cat (${list.size})**: $ids")
             }
         }
-    }.trim().take(8500)
+    }.trim().take(14_500)
 
     fun loadBundledSkillMarkdown(
         context: Context,
@@ -1005,12 +1021,14 @@ object ClaudeCodeSkills {
                 context.filesDir
             }
             val skillsRoot = File(baseHome, ".ayan_agent/skills").apply { mkdirs() }
-            val marker = File(skillsRoot, ".skills_synced_v3")
+            val marker = File(skillsRoot, ".skills_synced_v4")
             val expectedSig = "${allSkills.size}"
             if (marker.exists() &&
                 runCatching { marker.readText(Charsets.UTF_8).trim() }.getOrNull() == expectedSig &&
                 File(skillsRoot, "browser-automation/SKILL.md").exists() &&
-                File(skillsRoot, "apk-reverse-engineering/SKILL.md").exists()
+                File(skillsRoot, "apk-reverse-engineering/SKILL.md").exists() &&
+                File(skillsRoot, "hermes-agent/SKILL.md").exists() &&
+                File(skillsRoot, "opencode-plan-build-workflow/SKILL.md").exists()
             ) {
                 return@runCatching skillsRoot
             }
@@ -1058,7 +1076,7 @@ object ClaudeCodeSkills {
         matchedSkills: List<ClaudeSkill>,
         fallbackSkills: List<ClaudeSkill>
     ): List<Pair<ClaudeSkill, String>> {
-        val targets = matchedSkills.ifEmpty { fallbackSkills.take(3) }
+        val targets = matchedSkills.ifEmpty { fallbackSkills.take(6) }
         return targets.map { sk ->
             val diskFile = skillsRoot?.let { File(it, "${sk.id}/SKILL.md") }
             val content = if (diskFile != null && diskFile.exists() && diskFile.canRead()) {

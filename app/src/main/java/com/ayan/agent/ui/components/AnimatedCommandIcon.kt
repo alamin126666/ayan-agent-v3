@@ -81,7 +81,7 @@ fun classifyCommandIconKind(toolName: String, title: String = ""): CommandIconKi
         n == "search_files" || n == "glob_files" || n == "glob" -> CommandIconKind.SEARCH
         n == "list_files" -> CommandIconKind.LIST_FOLDER
         n == "todo_write" -> CommandIconKind.TODO
-        n == "read_skill" -> CommandIconKind.SKILL
+        n == "read_skill" || n == "read_skills" -> CommandIconKind.SKILL
         n == "ask_user" -> CommandIconKind.ASK_USER
         n == "run_command" || t.contains("command") || t.contains("apktool") || t.contains("gradle") -> CommandIconKind.TERMINAL_CMD
         else -> CommandIconKind.GENERIC

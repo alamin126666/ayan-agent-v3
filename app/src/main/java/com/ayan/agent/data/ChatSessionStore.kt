@@ -95,8 +95,33 @@ data class AgentMemory(
     val cachedClaudeMd: String = "",
     val cachedClaudeMdSource: String? = null,
     val lastSkillsWorkspaceKey: String? = null,
+    val promptTokensUsed: Long = 0L,
+    val completionTokensUsed: Long = 0L,
+    val totalTokensUsed: Long = 0L,
     val updatedAt: Long = System.currentTimeMillis()
 )
+
+fun formatCompactTokens(count: Long): String = when {
+    count <= 0L -> "0"
+    count < 1_000L -> count.toString()
+    count < 1_000_000L -> {
+        val tenths = (count / 100L).toInt()
+        val whole = tenths / 10
+        val frac = tenths % 10
+        if (frac == 0) "${whole}K" else "${whole}.${frac}K"
+    }
+    else -> {
+        val tenths = (count / 100_000L).toInt()
+        val whole = tenths / 10
+        val frac = tenths % 10
+        if (frac == 0) "${whole}M" else "${whole}.${frac}M"
+    }
+}
+
+fun formatExactTokens(count: Long): String {
+    if (count <= 0L) return "0"
+    return java.text.NumberFormat.getIntegerInstance(java.util.Locale.US).format(count)
+}
 
 data class ChatSession(
     val id: String,

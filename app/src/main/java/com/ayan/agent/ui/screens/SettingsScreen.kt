@@ -138,6 +138,7 @@ import com.ayan.agent.data.TermuxBootstrap
 import com.ayan.agent.data.github.GitHubClient
 import com.ayan.agent.data.github.GitHubConnector
 import com.ayan.agent.data.github.GitHubRepo
+import com.ayan.agent.data.provider.ApiLimitException
 import com.ayan.agent.data.provider.BaUnlimitedClient
 import com.ayan.agent.data.provider.BuiltInProviders
 import com.ayan.agent.data.provider.DEFAULT_OLLAMA_BASE_URL
@@ -146,6 +147,8 @@ import com.ayan.agent.data.provider.ModelInfo
 import com.ayan.agent.data.provider.OllamaConnectStage
 import com.ayan.agent.data.provider.OllamaConnector
 import com.ayan.agent.data.provider.ProviderConfig
+import com.ayan.agent.data.provider.parseProviderErrorMessage
+import com.ayan.agent.data.provider.popularModelsForProvider
 import android.os.PowerManager
 import android.provider.Settings
 import com.ayan.agent.data.AgentEffort
@@ -575,15 +578,17 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             store.setProviderId(id)
             if (prev != id) {
                 val curModel = store.modelId.first()
+                val fetchedForNew = store.fetchedModelsMap.first()[id].orEmpty().map { it.id }
+                val curatedForNew = popularModelsForProvider(id).map { it.id }
                 val custom = store.customProviders.first()
-                val otherDefaults = BuiltInProviders.allProviders(custom)
-                    .filter { it.id != id }
-                    .map { it.defaultModel }
-                    .toSet()
-                if (curModel in otherDefaults || (id == "ollama" && curModel.contains("/"))) {
+                val newDefault = BuiltInProviders.byId(id, custom)?.defaultModel
+                val isValidForNew = curModel.isNotBlank() &&
+                    (curModel == newDefault || curModel in curatedForNew || curModel in fetchedForNew)
+                if (!isValidForNew) {
                     store.setModelId("")
                 }
             }
+            fetchModelsError = null
         }
     }
 
@@ -660,6 +665,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             val provider = BuiltInProviders.byId(provId, customList, snap.ollamaBaseUrl) ?: return@launch
             val key = snap.allKeys[provId]?.firstOrNull().orEmpty()
             if (provider.requiresApiKey && key.isBlank()) {
+                val fallback = popularModelsForProvider(provider.id)
+                if (fallback.isNotEmpty() && store.fetchedModelsMap.first()[provider.id].isNullOrEmpty()) {
+                    store.saveFetchedModels(provider.id, fallback)
+                }
                 fetchModelsError = "আগে এই provider-এর অন্তত ১টি API key যোগ করুন।"
                 return@launch
             }
@@ -670,7 +679,14 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 store.saveFetchedModels(provider.id, list)
                 onSuccess()
             } catch (e: Exception) {
-                fetchModelsError = "Model fetch ব্যর্থ: ${e.message}"
+                val fallback = popularModelsForProvider(provider.id)
+                if (fallback.isNotEmpty() && store.fetchedModelsMap.first()[provider.id].isNullOrEmpty()) {
+                    store.saveFetchedModels(provider.id, fallback)
+                }
+                fetchModelsError = when (e) {
+                    is ApiLimitException -> parseProviderErrorMessage(e.code, e.body)
+                    else -> "Model fetch ব্যর্থ: ${e.message ?: "Unknown error"}"
+                }
             } finally {
                 fetchingModels = false
             }
@@ -1118,6 +1134,18 @@ private fun SettingsLoadedSections(
     if (showModelPicker) {
         val fetchedModelsMap by vm.fetchedModelsMap.collectAsState(initial = emptyMap())
         val currentModels = fetchedModelsMap[activeProvider.id].orEmpty()
+        val hasActiveKey = activeKeys.isNotEmpty()
+        var autoFetchedForId by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(activeProvider.id, currentModels.isEmpty(), hasActiveKey) {
+            if (currentModels.isEmpty() &&
+                autoFetchedForId != activeProvider.id &&
+                !vm.fetchingModels &&
+                (!activeProvider.requiresApiKey || hasActiveKey)
+            ) {
+                autoFetchedForId = activeProvider.id
+                vm.fetchModelsForCurrentProvider(customProviders)
+            }
+        }
         ModelPickerDialog(
             providerId = activeProvider.id,
             providerName = activeProvider.name,
@@ -1125,7 +1153,7 @@ private fun SettingsLoadedSections(
             selectedModelId = model.ifBlank { activeProvider.defaultModel },
             isFetching = vm.fetchingModels,
             fetchError = vm.fetchModelsError,
-            hasApiKey = activeKeys.isNotEmpty(),
+            hasApiKey = hasActiveKey,
             requiresApiKey = activeProvider.requiresApiKey,
             providerApiKeyUrl = activeProvider.resolvedApiKeyUrl(),
             isOllama = activeProvider.id == "ollama",

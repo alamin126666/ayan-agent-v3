@@ -42,7 +42,10 @@ data class ChatMessage(
 data class ChatTurnResult(
     val text: String,
     val toolCalls: List<AgentToolCall> = emptyList(),
-    val thinkingText: String = ""
+    val thinkingText: String = "",
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val totalTokens: Int = 0
 )
 
 /**
@@ -213,39 +216,116 @@ data class ModelInfo(
     val contextLength: Int? = null
 )
 
+enum class ProviderCategory(val label: String) {
+    KEYLESS_FREE("Key ছাড়াই ফ্রি"),
+    FREE_TIER("ফ্রি API Tier"),
+    LOCAL_OR_UNLIMITED("লোকাল / আনলিমিটেড"),
+    STANDARD("Standard / Custom")
+}
+
+fun classifyProviderCategory(provider: ProviderConfig, isCustom: Boolean = false): ProviderCategory = when {
+    provider.id == "ollama" || provider.id == "ba_unlimited" -> ProviderCategory.LOCAL_OR_UNLIMITED
+    !provider.requiresApiKey -> ProviderCategory.KEYLESS_FREE
+    provider.id in FREE_TIER_PROVIDER_IDS || provider.id == "openrouter" -> ProviderCategory.FREE_TIER
+    isCustom -> ProviderCategory.STANDARD
+    else -> ProviderCategory.STANDARD
+}
+
 val POPULAR_FREE_MODELS = listOf(
-    ModelInfo("google/gemini-2.0-flash-exp:free", "Gemini 2.0 Flash (Free)", isFree = true, pricingLabel = "Free"),
-    ModelInfo("meta-llama/llama-3.3-70b-instruct:free", "Llama 3.3 70B (Free)", isFree = true, pricingLabel = "Free"),
-    ModelInfo("deepseek/deepseek-r1:free", "DeepSeek R1 (Free)", isFree = true, pricingLabel = "Free"),
-    ModelInfo("deepseek/deepseek-chat:free", "DeepSeek V3 (Free)", isFree = true, pricingLabel = "Free"),
-    ModelInfo("qwen/qwen-2.5-coder-32b-instruct:free", "Qwen 2.5 Coder 32B (Free)", isFree = true, pricingLabel = "Free"),
-    ModelInfo("mistralai/mistral-small-24b-instruct-2501:free", "Mistral Small 24B (Free)", isFree = true, pricingLabel = "Free")
+    ModelInfo("openrouter/free", "OpenRouter Free Auto-Router", isFree = true, pricingLabel = "Free"),
+    ModelInfo("nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning (Free)", isFree = true, pricingLabel = "Free"),
+    ModelInfo("nvidia/nemotron-3-ultra-550b-a55b:free", "Nemotron 3 Ultra 550B (Free)", isFree = true, pricingLabel = "Free"),
+    ModelInfo("z-ai/glm-5.3:free", "GLM 5.3 (Free)", isFree = true, pricingLabel = "Free"),
+    ModelInfo("google/gemma-4-26b-a4b-it:free", "Gemma 4 26B (Free)", isFree = true, pricingLabel = "Free"),
+    ModelInfo("google/gemma-4-31b-it:free", "Gemma 4 31B (Free)", isFree = true, pricingLabel = "Free"),
+    ModelInfo("nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL (Free)", isFree = true, pricingLabel = "Free")
+)
+
+val POPULAR_FREE_AI_MODELS = listOf(
+    ModelInfo("auto-coding", "Free.ai Auto Coding (Keyless)", isFree = true, pricingLabel = "No Key Free", contextLength = 32768),
+    ModelInfo("auto", "Free.ai Auto Router (Keyless)", isFree = true, pricingLabel = "No Key Free", contextLength = 32768),
+    ModelInfo("auto-reasoning", "Free.ai Reasoning Thinking (Keyless)", isFree = true, pricingLabel = "No Key Free", contextLength = 32768),
+    ModelInfo("qwen3-coder", "Qwen 3 Coder (Keyless)", isFree = true, pricingLabel = "No Key Free", contextLength = 32768),
+    ModelInfo("deepseek-r1", "DeepSeek R1 Thinking (Keyless)", isFree = true, pricingLabel = "No Key Free", contextLength = 32768),
+    ModelInfo("auto-fast", "Free.ai Fast (Keyless)", isFree = true, pricingLabel = "No Key Free", contextLength = 32768),
+    ModelInfo("qwen-vl", "Qwen VL Vision (Keyless)", isFree = true, pricingLabel = "No Key Free", contextLength = 32768)
+)
+
+val POPULAR_POLLINATIONS_MODELS = listOf(
+    ModelInfo("openai-fast", "GPT-Luna Fast (Keyless Free)", isFree = true, pricingLabel = "No Key Free")
+)
+
+val POPULAR_NAGA_MODELS = listOf(
+    ModelInfo("z-ai/glm-5.3:free", "GLM 5.3 (Free)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning (Free)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL (Free)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("scaledown/toolcall-fast:free", "ScaleDown ToolCall Fast (Free)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("meta/muse-ember-1.1:free", "Muse Ember 1.1 (Free)", isFree = true, pricingLabel = "Free Tier")
+)
+
+val POPULAR_VOIDAI_MODELS = listOf(
+    ModelInfo("gpt-4o-mini", "GPT-4o Mini (Free Tier)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("gpt-oss-120b", "GPT-OSS 120B (Free Tier)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("gpt-oss-20b", "GPT-OSS 20B (Free Tier)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("gpt-4.1-mini", "GPT-4.1 Mini (Free Tier)", isFree = true, pricingLabel = "Free Tier")
+)
+
+val POPULAR_OVH_MODELS = listOf(
+    ModelInfo("gemma-4-26b-a4b", "Gemma 4 26B (Keyless)", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("gpt-oss-120b", "GPT-OSS 120B (Keyless)", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("Qwen3.5-9B", "Qwen 3.5 9B (Keyless)", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("DeepSeek-V4.1-Flash-1017", "DeepSeek V4.1 Flash", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("Meta-Llama-3_3-70B-Instruct", "Llama 3.3 70B Instruct", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("qwen3-vl-30b-a3b", "Qwen 3 VL 30B", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("Mistral-Small-3.2-24B-Instruct-2506", "Mistral Small 3.2 24B", isFree = true, pricingLabel = "No Key Free")
+)
+
+val POPULAR_KILO_MODELS = listOf(
+    ModelInfo("nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning (Free)", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL (Free)", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "Nemotron 3 Nano Reasoning (Free)", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("z-ai/glm-5.3:free", "GLM 5.3 (Free)", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("nvidia/nemotron-3-ultra-550b-a55b:free", "Nemotron 3 Ultra 550B (Free)", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("kilo-auto/free", "Kilo Auto Free Router", isFree = true, pricingLabel = "No Key Free")
+)
+
+val POPULAR_LLM7_MODELS = listOf(
+    ModelInfo("gpt-oss:20b", "GPT-OSS 20B (Keyless)", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("gemma4:31b", "Gemma 4 31B (Keyless)", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("minimax-m2.7", "MiniMax M2.7 (Keyless)", isFree = true, pricingLabel = "No Key Free"),
+    ModelInfo("mistral-Nemo-Instruct-2407", "Mistral Nemo 2407 (Keyless)", isFree = true, pricingLabel = "No Key Free")
+)
+
+val POPULAR_OPENCODE_ZEN_MODELS = listOf(
+    ModelInfo("big-pickle", "Big Pickle (OpenCode Key)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("minimax-m2.5-free", "MiniMax M2.5 Free", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("glm-4.7-free", "GLM 4.7 Free", isFree = true, pricingLabel = "Free Tier")
 )
 
 val POPULAR_OLLAMA_MODELS = listOf(
-    ModelInfo("qwen2.5-coder:7b", "Qwen 2.5 Coder 7B", isFree = true, pricingLabel = "Local"),
-    ModelInfo("llama3.2:latest", "Llama 3.2", isFree = true, pricingLabel = "Local"),
-    ModelInfo("deepseek-r1:8b", "DeepSeek R1 8B", isFree = true, pricingLabel = "Local"),
-    ModelInfo("gemma3:4b", "Gemma 3 4B", isFree = true, pricingLabel = "Local"),
-    ModelInfo("codellama:7b", "CodeLlama 7B", isFree = true, pricingLabel = "Local"),
-    ModelInfo("llava:7b", "LLaVA 7B (Vision)", isFree = true, pricingLabel = "Local")
+    ModelInfo("qwen2.5-coder:7b", "Qwen 2.5 Coder 7B (Local)", isFree = true, pricingLabel = "Local"),
+    ModelInfo("llama3.2:latest", "Llama 3.2 (Local)", isFree = true, pricingLabel = "Local"),
+    ModelInfo("deepseek-r1:8b", "DeepSeek R1 8B (Local)", isFree = true, pricingLabel = "Local"),
+    ModelInfo("gemma3:4b", "Gemma 3 4B (Local)", isFree = true, pricingLabel = "Local"),
+    ModelInfo("deepseek-v3.1:671b-cloud", "DeepSeek V3.1 671B (Cloud Key)", isFree = true, pricingLabel = "Ollama Cloud"),
+    ModelInfo("gpt-oss:120b-cloud", "GPT-OSS 120B (Cloud Key)", isFree = true, pricingLabel = "Ollama Cloud")
 )
 
 val POPULAR_HUGGINGFACE_MODELS = listOf(
-    ModelInfo("Qwen/Qwen2.5-Coder-32B-Instruct", "Qwen 2.5 Coder 32B", isFree = true, pricingLabel = "HF Free"),
+    ModelInfo("deepseek-ai/DeepSeek-V4.1-Flash-1214", "DeepSeek V4.1 Flash", isFree = true, pricingLabel = "HF Free"),
+    ModelInfo("Qwen/Qwen4-35B-A3B", "Qwen 4 35B-A3B", isFree = true, pricingLabel = "HF Free"),
+    ModelInfo("zai-org/GLM-5.3", "GLM 5.3", isFree = true, pricingLabel = "HF Free"),
+    ModelInfo("moonshotai/Kimi-K3.1-Pro", "Kimi K3.1 Pro", isFree = true, pricingLabel = "HF Free"),
     ModelInfo("meta-llama/Llama-3.3-70B-Instruct", "Llama 3.3 70B Instruct", isFree = true, pricingLabel = "HF Free"),
-    ModelInfo("deepseek-ai/DeepSeek-R1", "DeepSeek R1", isFree = true, pricingLabel = "HF Free"),
-    ModelInfo("Qwen/Qwen2.5-72B-Instruct", "Qwen 2.5 72B Instruct", isFree = true, pricingLabel = "HF Free"),
-    ModelInfo("mistralai/Mistral-Small-24B-Instruct-2501", "Mistral Small 24B", isFree = true, pricingLabel = "HF Free"),
-    ModelInfo("google/gemma-2-27b-it", "Gemma 2 27B IT", isFree = true, pricingLabel = "HF Free")
+    ModelInfo("Qwen/Qwen2.5-Coder-32B-Instruct", "Qwen 2.5 Coder 32B", isFree = true, pricingLabel = "HF Free")
 )
 
 val POPULAR_GROQ_MODELS = listOf(
     ModelInfo("llama-3.3-70b-versatile", "Llama 3.3 70B Versatile", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("openai/gpt-oss-120b", "GPT-OSS 120B (Groq)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("openai/gpt-oss-20b", "GPT-OSS 20B (Groq)", isFree = true, pricingLabel = "Free Tier"),
     ModelInfo("llama-3.1-8b-instant", "Llama 3.1 8B Instant", isFree = true, pricingLabel = "Free Tier"),
-    ModelInfo("deepseek-r1-distill-llama-70b", "DeepSeek R1 Llama 70B", isFree = true, pricingLabel = "Free Tier"),
-    ModelInfo("qwen-qwq-32b", "Qwen QwQ 32B", isFree = true, pricingLabel = "Free Tier"),
-    ModelInfo("gemma2-9b-it", "Gemma 2 9B", isFree = true, pricingLabel = "Free Tier")
+    ModelInfo("qwen/qwen3.8-27b", "Qwen 3.8 27B", isFree = true, pricingLabel = "Free Tier")
 )
 
 val POPULAR_CEREBRAS_MODELS = listOf(
@@ -257,16 +337,17 @@ val POPULAR_CEREBRAS_MODELS = listOf(
 
 val POPULAR_SAMBANOVA_MODELS = listOf(
     ModelInfo("Meta-Llama-3.3-70B-Instruct", "Llama 3.3 70B Instruct", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("GLM-5.3", "GLM 5.3", isFree = true, pricingLabel = "Free Tier"),
     ModelInfo("DeepSeek-R1", "DeepSeek R1", isFree = true, pricingLabel = "Free Tier"),
     ModelInfo("DeepSeek-V3-0324", "DeepSeek V3", isFree = true, pricingLabel = "Free Tier"),
     ModelInfo("Qwen2.5-Coder-32B-Instruct", "Qwen 2.5 Coder 32B", isFree = true, pricingLabel = "Free Tier")
 )
 
 val POPULAR_NVIDIA_MODELS = listOf(
+    ModelInfo("nvidia/nemotron-3-ultra-550b-a55b", "Nemotron 3 Ultra 550B", isFree = true, pricingLabel = "Free Tier"),
     ModelInfo("meta/llama-3.3-70b-instruct", "Llama 3.3 70B Instruct", isFree = true, pricingLabel = "Free Tier"),
     ModelInfo("deepseek-ai/deepseek-r1", "DeepSeek R1", isFree = true, pricingLabel = "Free Tier"),
-    ModelInfo("qwen/qwen2.5-coder-32b-instruct", "Qwen 2.5 Coder 32B", isFree = true, pricingLabel = "Free Tier"),
-    ModelInfo("mistralai/mistral-large-2-instruct", "Mistral Large 2", isFree = true, pricingLabel = "Free Tier")
+    ModelInfo("qwen/qwen2.5-coder-32b-instruct", "Qwen 2.5 Coder 32B", isFree = true, pricingLabel = "Free Tier")
 )
 
 val POPULAR_GITHUB_MODELS = listOf(
@@ -282,13 +363,44 @@ val POPULAR_MISTRAL_MODELS = listOf(
     ModelInfo("open-mistral-nemo", "Mistral Nemo", isFree = true, pricingLabel = "Free Tier")
 )
 
-val POPULAR_POLLINATIONS_MODELS = listOf(
-    ModelInfo("openai", "GPT-4o Mini (Pollinations)", isFree = true, pricingLabel = "No Key Free"),
-    ModelInfo("openai-large", "GPT-4o (Pollinations)", isFree = true, pricingLabel = "No Key Free"),
-    ModelInfo("qwen-coder", "Qwen 2.5 Coder 32B", isFree = true, pricingLabel = "No Key Free"),
-    ModelInfo("deepseek-reasoning", "DeepSeek R1", isFree = true, pricingLabel = "No Key Free"),
-    ModelInfo("mistral", "Mistral Small", isFree = true, pricingLabel = "No Key Free"),
-    ModelInfo("llama", "Llama 3.3 70B", isFree = true, pricingLabel = "No Key Free")
+val POPULAR_ZAI_MODELS = listOf(
+    ModelInfo("glm-4.7-flash", "GLM 4.7 Flash (Free)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("glm-4.6v-flash", "GLM 4.6V Flash (Vision)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("glm-4.5-flash", "GLM 4.5 Flash (Free)", isFree = true, pricingLabel = "Free Tier")
+)
+
+val POPULAR_VAAYA_MODELS = listOf(
+    ModelInfo("vaaya/free", "Vaaya Free Auto", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("openai/gpt-oss-120b:free", "GPT-OSS 120B (Free)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("deepseek/deepseek-v4-flash:free", "DeepSeek V4 Flash (Free)", isFree = true, pricingLabel = "Free Tier")
+)
+
+val POPULAR_COHERE_MODELS = listOf(
+    ModelInfo("command-a-03-2025", "Command A (Free Trial)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("command-r-plus-08-2024", "Command R+ (Free Trial)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("command-r-08-2024", "Command R", isFree = true, pricingLabel = "Free Tier")
+)
+
+val POPULAR_CHUTES_MODELS = listOf(
+    ModelInfo("deepseek-ai/DeepSeek-V3-0324", "DeepSeek V3 0324", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("deepseek-ai/DeepSeek-R1", "DeepSeek R1", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("google/gemma-4-26B-A4B-it-TEE", "Gemma 4 26B", isFree = true, pricingLabel = "Free Tier")
+)
+
+val POPULAR_RUNCRATE_MODELS = listOf(
+    ModelInfo("Qwen/Qwen3-32B", "Qwen 3 32B", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("deepseek-ai/DeepSeek-V3-0324", "DeepSeek V3", isFree = true, pricingLabel = "Free Tier")
+)
+
+val POPULAR_INPHERIO_MODELS = listOf(
+    ModelInfo("qwen3.5:2b", "Qwen 3.5 2B (Free)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("qwen3.5:0.8b", "Qwen 3.5 0.8B (Free)", isFree = true, pricingLabel = "Free Tier"),
+    ModelInfo("granite3.3:2b", "Granite 3.3 2B (Free)", isFree = true, pricingLabel = "Free Tier")
+)
+
+val POPULAR_TOKENROUTER_MODELS = listOf(
+    ModelInfo("deepseek/deepseek-v4.1-flash-1214-free", "DeepSeek V4.1 Flash (Free)", isFree = true, pricingLabel = "Free"),
+    ModelInfo("deepseek/deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash Alias", isFree = true, pricingLabel = "Free")
 )
 
 val POPULAR_GEMINI_MODELS = listOf(
@@ -305,6 +417,15 @@ val POPULAR_BA_UNLIMITED_MODELS = listOf(
 )
 
 fun popularModelsForProvider(providerId: String): List<ModelInfo> = when (providerId) {
+    "free_ai" -> POPULAR_FREE_AI_MODELS
+    "openrouter" -> POPULAR_FREE_MODELS
+    "pollinations" -> POPULAR_POLLINATIONS_MODELS
+    "ovhcloud" -> POPULAR_OVH_MODELS
+    "kilo" -> POPULAR_KILO_MODELS
+    "llm7" -> POPULAR_LLM7_MODELS
+    "naga" -> POPULAR_NAGA_MODELS
+    "voidai" -> POPULAR_VOIDAI_MODELS
+    "opencode_zen" -> POPULAR_OPENCODE_ZEN_MODELS
     "ba_unlimited" -> POPULAR_BA_UNLIMITED_MODELS
     "huggingface" -> POPULAR_HUGGINGFACE_MODELS
     "groq" -> POPULAR_GROQ_MODELS
@@ -313,34 +434,110 @@ fun popularModelsForProvider(providerId: String): List<ModelInfo> = when (provid
     "nvidia" -> POPULAR_NVIDIA_MODELS
     "github" -> POPULAR_GITHUB_MODELS
     "mistral" -> POPULAR_MISTRAL_MODELS
-    "pollinations" -> POPULAR_POLLINATIONS_MODELS
+    "zai" -> POPULAR_ZAI_MODELS
+    "vaaya" -> POPULAR_VAAYA_MODELS
+    "cohere" -> POPULAR_COHERE_MODELS
+    "chutes" -> POPULAR_CHUTES_MODELS
+    "runcrate" -> POPULAR_RUNCRATE_MODELS
+    "inpherio" -> POPULAR_INPHERIO_MODELS
+    "tokenrouter" -> POPULAR_TOKENROUTER_MODELS
     "gemini" -> POPULAR_GEMINI_MODELS
     "ollama" -> POPULAR_OLLAMA_MODELS
-    else -> POPULAR_FREE_MODELS
+    else -> emptyList()
 }
 
 internal val FREE_TIER_PROVIDER_IDS = setOf(
-    "ba_unlimited", "huggingface", "groq", "gemini", "cerebras", "sambanova", "nvidia", "github", "mistral", "pollinations"
+    "free_ai", "ba_unlimited", "pollinations", "ovhcloud", "kilo", "llm7", "naga", "voidai",
+    "opencode_zen", "huggingface", "groq", "gemini", "cerebras", "sambanova", "nvidia", "github",
+    "mistral", "zai", "vaaya", "cohere", "chutes", "runcrate", "inpherio"
 )
 
-/** Built-in providers including Hugging Face and popular free-tier providers. */
+internal val MIXED_PRICING_PROVIDER_IDS = setOf(
+    "openrouter", "kilo", "tokenrouter", "llm7", "chutes", "naga", "voidai"
+)
+
+/** Built-in providers ordered with 100% free keyless providers at the very top. */
 object BuiltInProviders {
     val list = listOf(
         ProviderConfig(
-            id = "openrouter",
-            name = "OpenRouter",
-            baseUrl = "https://openrouter.ai/api/v1",
-            defaultModel = "google/gemini-2.0-flash-exp:free",
-            freeTierNote = "openrouter.ai/settings/keys • অনেকগুলো :free মডেল",
-            apiKeyUrl = "https://openrouter.ai/settings/keys"
+            id = "free_ai",
+            name = "Free.ai Gateway (Keyless Free)",
+            baseUrl = "https://api.free.ai/v1",
+            defaultModel = "auto-coding",
+            requiresApiKey = false,
+            freeTierNote = "Key ছাড়াই ১০০% ফ্রি • Qwen3 Coder, DeepSeek R1, Reasoning & Tools সাপোর্ট",
+            apiKeyUrl = "https://free.ai/"
         ),
         ProviderConfig(
-            id = "huggingface",
-            name = "Hugging Face",
-            baseUrl = "https://router.huggingface.co/v1",
-            defaultModel = "Qwen/Qwen2.5-Coder-32B-Instruct",
-            freeTierNote = "huggingface.co/settings/tokens • hf_ টোকেন ফ্রি",
-            apiKeyUrl = "https://huggingface.co/settings/tokens"
+            id = "kilo",
+            name = "Kilo Code Gateway (Keyless Free)",
+            baseUrl = "https://api.kilo.ai/api/gateway",
+            defaultModel = "nvidia/nemotron-3.5-lightning:free",
+            requiresApiKey = false,
+            freeTierNote = "Key ছাড়াই সরাসরি ফ্রি (:free মডেল) • 200 req/hr • Tools সাপোর্ট",
+            apiKeyUrl = "https://app.kilo.ai/"
+        ),
+        ProviderConfig(
+            id = "ovhcloud",
+            name = "OVHcloud AI (Keyless Free)",
+            baseUrl = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+            defaultModel = "gemma-4-26b-a4b",
+            requiresApiKey = false,
+            freeTierNote = "Key ছাড়াই ফ্রি • Gemma 4, GPT-OSS 120B, Qwen 3.5, DeepSeek V4.1",
+            apiKeyUrl = "https://endpoints.ai.cloud.ovh.net/"
+        ),
+        ProviderConfig(
+            id = "llm7",
+            name = "LLM7.io (Keyless Free)",
+            baseUrl = "https://api.llm7.io/v1",
+            defaultModel = "gpt-oss:20b",
+            requiresApiKey = false,
+            freeTierNote = "Key ছাড়াই ফ্রি GPT-OSS 20B, Gemma 4 31B, MiniMax M2.7 (Turbo Tier)",
+            apiKeyUrl = "https://dash.llm7.io/"
+        ),
+        ProviderConfig(
+            id = "pollinations",
+            name = "Pollinations AI (Keyless Free)",
+            baseUrl = "https://text.pollinations.ai/openai",
+            defaultModel = "openai-fast",
+            requiresApiKey = false,
+            freeTierNote = "Key ছাড়াই সরাসরি ফ্রি • বেশি স্পিডের জন্য enter.pollinations.ai Key দিতে পারেন",
+            apiKeyUrl = "https://enter.pollinations.ai/"
+        ),
+        ProviderConfig(
+            id = "naga",
+            name = "Naga AI (Free :free Models)",
+            baseUrl = "https://api.naga.ac/v1",
+            defaultModel = "z-ai/glm-5.3:free",
+            requiresApiKey = true,
+            freeTierNote = "naga.ac-এ ফ্রি Key নিলে :free (GLM 5.3, Nemotron 3.5) মডেল ফ্রি",
+            apiKeyUrl = "https://naga.ac/dashboard/api-keys"
+        ),
+        ProviderConfig(
+            id = "voidai",
+            name = "VoidAI (Free Developer Tier)",
+            baseUrl = "https://api.voidai.app/v1",
+            defaultModel = "gpt-4o-mini",
+            requiresApiKey = true,
+            freeTierNote = "voidai.app-এ ফ্রি অ্যাকাউন্ট Key দিয়ে দৈনিক ফ্রি ক্রেডিট",
+            apiKeyUrl = "https://voidai.app/"
+        ),
+        ProviderConfig(
+            id = "opencode_zen",
+            name = "OpenCode Zen (Free Tier)",
+            baseUrl = "https://opencode.ai/zen/v1",
+            defaultModel = "big-pickle",
+            requiresApiKey = true,
+            freeTierNote = "opencode.ai/auth থেকে ফ্রি API Key দিলে Big Pickle ও Free মডেল চলবে",
+            apiKeyUrl = "https://opencode.ai/auth"
+        ),
+        ProviderConfig(
+            id = "openrouter",
+            name = "OpenRouter (Free Models)",
+            baseUrl = "https://openrouter.ai/api/v1",
+            defaultModel = "openrouter/free",
+            freeTierNote = "openrouter.ai/settings/keys • :free মডেলগুলো ফ্রি",
+            apiKeyUrl = "https://openrouter.ai/settings/keys"
         ),
         ProviderConfig(
             id = "groq",
@@ -352,24 +549,23 @@ object BuiltInProviders {
         ),
         ProviderConfig(
             id = "gemini",
-            name = "Google Gemini",
+            name = "Google Gemini (Free Tier)",
             baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
             defaultModel = "gemini-2.5-flash",
             freeTierNote = "aistudio.google.com/app/apikey • ফ্রি কোটা",
             apiKeyUrl = "https://aistudio.google.com/app/apikey"
         ),
         ProviderConfig(
-            id = "pollinations",
-            name = "Pollinations AI (Keyless)",
-            baseUrl = "https://text.pollinations.ai/openai",
-            defaultModel = "openai",
-            requiresApiKey = false,
-            freeTierNote = "API key ছাড়াই সরাসরি ফ্রি ব্যবহার করা যায়",
-            apiKeyUrl = "https://enter.pollinations.ai/"
+            id = "huggingface",
+            name = "Hugging Face (Free Router)",
+            baseUrl = "https://router.huggingface.co/v1",
+            defaultModel = "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            freeTierNote = "huggingface.co/settings/tokens • hf_ টোকেন ফ্রি",
+            apiKeyUrl = "https://huggingface.co/settings/tokens"
         ),
         ProviderConfig(
             id = "cerebras",
-            name = "Cerebras (Free)",
+            name = "Cerebras (Ultra-Fast Free)",
             baseUrl = "https://api.cerebras.ai/v1",
             defaultModel = "llama-3.3-70b",
             freeTierNote = "cloud.cerebras.ai • ফ্রি হাই-স্পিড টোকেন",
@@ -380,7 +576,7 @@ object BuiltInProviders {
             name = "SambaNova Cloud (Free)",
             baseUrl = "https://api.sambanova.ai/v1",
             defaultModel = "Meta-Llama-3.3-70B-Instruct",
-            freeTierNote = "cloud.sambanova.ai/apis • ফ্রি DeepSeek ও Llama",
+            freeTierNote = "cloud.sambanova.ai/apis • ফ্রি DeepSeek, GLM ও Llama",
             apiKeyUrl = "https://cloud.sambanova.ai/apis"
         ),
         ProviderConfig(
@@ -408,6 +604,62 @@ object BuiltInProviders {
             apiKeyUrl = "https://console.mistral.ai/api-keys"
         ),
         ProviderConfig(
+            id = "zai",
+            name = "Z.ai / Zhipu GLM (Free)",
+            baseUrl = "https://api.z.ai/api/paas/v4",
+            defaultModel = "glm-4.7-flash",
+            freeTierNote = "z.ai • GLM-4.7-Flash ও GLM-4.6V-Flash স্থায়ী ফ্রি",
+            apiKeyUrl = "https://z.ai/manage-apikey/apikey-list"
+        ),
+        ProviderConfig(
+            id = "vaaya",
+            name = "Vaaya AI (Free 200K/day)",
+            baseUrl = "https://vaaya.ai/api/llm/v1",
+            defaultModel = "vaaya/free",
+            freeTierNote = "vaaya.ai • দৈনিক 200K ফ্রি টোকেন (GitHub লগইন)",
+            apiKeyUrl = "https://vaaya.ai/"
+        ),
+        ProviderConfig(
+            id = "cohere",
+            name = "Cohere (Free Trial)",
+            baseUrl = "https://api.cohere.ai/compatibility/v1",
+            defaultModel = "command-a-03-2025",
+            freeTierNote = "dashboard.cohere.com/api-keys • কার্ড ছাড়াই ফ্রি Trial Key",
+            apiKeyUrl = "https://dashboard.cohere.com/api-keys"
+        ),
+        ProviderConfig(
+            id = "chutes",
+            name = "Chutes AI (Open Models)",
+            baseUrl = "https://llm.chutes.ai/v1",
+            defaultModel = "deepseek-ai/DeepSeek-V3-0324",
+            freeTierNote = "chutes.ai • ওপেন ওয়েট মডেল রাউটার",
+            apiKeyUrl = "https://chutes.ai/app"
+        ),
+        ProviderConfig(
+            id = "runcrate",
+            name = "Runcrate AI (Free Weekly)",
+            baseUrl = "https://api.runcrate.ai/v1",
+            defaultModel = "Qwen/Qwen3-32B",
+            freeTierNote = "runcrate.ai • GitHub সাইন-ইনে সাপ্তাহিক ফ্রি কোটা",
+            apiKeyUrl = "https://www.runcrate.ai/inference/free"
+        ),
+        ProviderConfig(
+            id = "inpherio",
+            name = "Inpherio (Free 100/day)",
+            baseUrl = "https://inpherio.co.uk/v1",
+            defaultModel = "qwen3.5:2b",
+            freeTierNote = "inpherio.co.uk • ইমেইল ভেরিফিকেশনে দৈনিক ১০০টি ফ্রি কল",
+            apiKeyUrl = "https://inpherio.co.uk/free-models"
+        ),
+        ProviderConfig(
+            id = "tokenrouter",
+            name = "TokenRouter",
+            baseUrl = "https://api.tokenrouter.com/v1",
+            defaultModel = "deepseek/deepseek-v4.1-flash-1214-free",
+            freeTierNote = "tokenrouter.com • ইউনিফাইড LLM রাউটার (API Key প্রয়োজন)",
+            apiKeyUrl = "https://tokenrouter.com/"
+        ),
+        ProviderConfig(
             id = "deepseek",
             name = "DeepSeek",
             baseUrl = "https://api.deepseek.com/v1",
@@ -432,11 +684,11 @@ object BuiltInProviders {
         ),
         ProviderConfig(
             id = "ollama",
-            name = "Ollama",
+            name = "Ollama (Local / Cloud)",
             baseUrl = DEFAULT_OLLAMA_BASE_URL,
             defaultModel = "qwen2.5-coder:7b",
             requiresApiKey = false,
-            freeTierNote = "Local / LAN / Ollama Cloud • Key ঐচ্ছিক",
+            freeTierNote = "Local (ollama serve) Key ছাড়াই • Ollama Cloud (ollama.com)-এ ফ্রি API Key লাগে",
             apiKeyUrl = "https://ollama.com/settings/keys"
         ),
         ProviderConfig(
@@ -577,23 +829,45 @@ object ModelFetcher {
         return fetchOpenAiStyleModels("ollama", provider.chatBaseUrl(), apiKey)
     }
 
+    private val defaultBrowserUserAgent =
+        "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private fun isNonChatUtilityModel(providerId: String, id: String, obj: JsonObject): Boolean {
+        val low = id.lowercase()
+        val supportsChat = obj.get("supports_chat")?.takeIf { it.isJsonPrimitive }
+        if (supportsChat != null && !supportsChat.asBoolean) return true
+        val modelType = obj.get("type")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase()
+        if (modelType != null && modelType !in listOf("chat", "text", "llm", "reasoning")) return true
+        if (low.contains("whisper") || low.contains("embedding") || low.startsWith("bge-") ||
+            low.contains("-tts") || low.startsWith("nvr-tts") || low.contains("stable-diffusion") ||
+            low.contains("guard-gen") || low.contains("inkling-2-small")
+        ) {
+            return true
+        }
+        if (providerId == "ovhcloud" && low == "clef-flash") return true
+        return false
+    }
+
     private fun fetchOpenAiStyleModels(
         providerId: String,
         baseUrl: String,
         apiKey: String
     ): List<ModelInfo> {
+        val cleanBase = baseUrl.trimEnd('/')
         val modelsUrl = if (providerId == "pollinations") {
             "https://text.pollinations.ai/models"
         } else {
-            "$baseUrl/models"
+            "$cleanBase/models"
         }
         val reqBuilder = Request.Builder()
             .url(modelsUrl)
+            .header("User-Agent", defaultBrowserUserAgent)
+            .header("Accept", "application/json")
             .get()
         if (apiKey.isNotBlank()) {
             reqBuilder.header("Authorization", "Bearer $apiKey")
         }
-        if (baseUrl.contains("openrouter", ignoreCase = true)) {
+        if (cleanBase.contains("openrouter", ignoreCase = true)) {
             reqBuilder.header("HTTP-Referer", "https://github.com/alamin126666/ayan-agent")
             reqBuilder.header("X-Title", "Ayan Agent")
         }
@@ -607,57 +881,87 @@ object ModelFetcher {
                 else -> return popularModelsForProvider(providerId)
             }
             val out = mutableListOf<ModelInfo>()
-            val isFreeTierProvider = providerId in FREE_TIER_PROVIDER_IDS
+            val isPureFreeTier = providerId in FREE_TIER_PROVIDER_IDS && providerId !in MIXED_PRICING_PROVIDER_IDS
+            val isMixedProvider = providerId in MIXED_PRICING_PROVIDER_IDS ||
+                (providerId !in BuiltInProviders.list.mapTo(HashSet()) { it.id })
             for (el in data) {
                 if (!el.isJsonObject) continue
                 val obj = el.asJsonObject
                 val id = obj.get("id")?.takeIf { !it.isJsonNull }?.asString
                     ?: obj.get("name")?.takeIf { !it.isJsonNull }?.asString
                     ?: continue
+                if (isNonChatUtilityModel(providerId, id, obj)) continue
                 val name = obj.get("friendly_name")?.takeIf { !it.isJsonNull }?.asString
                     ?: obj.get("name")?.takeIf { !it.isJsonNull }?.asString
                     ?: obj.get("description")?.takeIf { !it.isJsonNull }?.asString
                     ?: id
-                val ctx = obj.get("context_length")?.takeIf { !it.isJsonNull }?.asInt
-
-                // Exclude models known to have special agentic harness restrictions on OpenRouter
-                if (id.contains("inkling-2-small", ignoreCase = true)) continue
+                val ctx = (obj.get("context_length")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.let { runCatching { it.asInt }.getOrNull() })
+                    ?: (obj.get("context_window")?.takeIf { it.isJsonObject }?.asJsonObject
+                        ?.get("tokens")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                        ?.let { runCatching { it.asInt }.getOrNull() })
 
                 val pricingObj = obj.get("pricing")?.takeIf { it.isJsonObject }?.asJsonObject
-                val promptPrice = pricingObj?.get("prompt")?.takeIf { !it.isJsonNull }?.asString?.toDoubleOrNull()
-                val completionPrice = pricingObj?.get("completion")?.takeIf { !it.isJsonNull }?.asString?.toDoubleOrNull()
+                val promptPrice = pricingObj?.get("prompt")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.let { runCatching { it.asString.toDouble() }.getOrNull() }
+                val completionPrice = pricingObj?.get("completion")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.let { runCatching { it.asString.toDouble() }.getOrNull() }
+                val inputPrice = pricingObj?.get("input")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.let { runCatching { it.asString.toDouble() }.getOrNull() }
+                val pricingUnit = pricingObj?.get("unit")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString.orEmpty()
+                val tierStr = obj.get("tier")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.lowercase()
+                val usageBasedOnly = obj.get("usage_based_only")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.let { runCatching { it.asBoolean }.getOrNull() }
+                val freeFlag = obj.get("is_free")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.let { runCatching { it.asBoolean }.getOrNull() } == true
 
                 val isFree = when {
-                    providerId == "ollama" -> true
-                    providerId == "pollinations" -> true
-                    id.endsWith(":free", ignoreCase = true) || id.contains(":free") -> true
+                    providerId == "ollama" || providerId == "pollinations" || providerId == "ovhcloud" || providerId == "free_ai" -> true
+                    providerId == "llm7" -> tierStr == "turbo" || tierStr == "anonymous" || tierStr == "free" || usageBasedOnly == false
+                    id.equals("openrouter/free", ignoreCase = true) ||
+                        id.equals("kilo-auto/free", ignoreCase = true) ||
+                        id.equals("vaaya/free", ignoreCase = true) ||
+                        id.endsWith(":free", ignoreCase = true) ||
+                        id.endsWith("-free", ignoreCase = true) ||
+                        id.contains(":free") -> true
+                    freeFlag || tierStr in listOf("anonymous", "free") -> true
                     promptPrice != null && completionPrice != null ->
                         promptPrice == 0.0 && completionPrice == 0.0
-                    isFreeTierProvider -> true
+                    inputPrice != null -> inputPrice == 0.0
+                    providerId == "opencode_zen" && id.contains("pickle", ignoreCase = true) -> true
+                    isPureFreeTier -> true
+                    isMixedProvider -> false
                     else -> false
                 }
                 val pricingLabel = when {
-                    providerId == "ollama" -> "Local"
-                    providerId == "pollinations" -> "No Key Free"
+                    providerId == "ollama" -> if (id.contains("-cloud")) "Ollama Cloud" else "Local"
+                    providerId == "pollinations" || providerId == "free_ai" || providerId == "ovhcloud" -> "No Key Free"
+                    providerId == "llm7" && isFree -> "No Key Free"
+                    providerId == "kilo" && isFree -> "No Key Free"
                     isFree && providerId == "huggingface" -> "HF Free"
-                    isFree && isFreeTierProvider -> "Free Tier"
+                    isFree && providerId in FREE_TIER_PROVIDER_IDS -> "Free Tier"
                     isFree -> "Free"
                     promptPrice != null && promptPrice > 0.0 -> {
                         val perM = promptPrice * 1_000_000.0
+                        "$${"%.2f".format(perM)}/1M"
+                    }
+                    inputPrice != null && inputPrice > 0.0 -> {
+                        val perM = if (pricingUnit.contains("1M", ignoreCase = true)) inputPrice else inputPrice * 1_000_000.0
                         "$${"%.2f".format(perM)}/1M"
                     }
                     else -> "Paid"
                 }
                 out.add(ModelInfo(id = id, name = name, isFree = isFree, pricingLabel = pricingLabel, contextLength = ctx))
             }
-            // Merge curated free recommendations for this provider if missing
+            // Merge curated recommendations for known built-in providers only (never pollute custom providers)
+            val curated = popularModelsForProvider(providerId)
             val existingIds = out.mapTo(HashSet()) { it.id }
-            popularModelsForProvider(providerId).forEach { rec ->
+            curated.forEach { rec ->
                 if (rec.id !in existingIds) {
                     out.add(rec)
                 }
             }
-            val popIds = popularModelsForProvider(providerId).mapTo(HashSet()) { it.id }
+            val popIds = curated.mapTo(HashSet()) { it.id }
             return out.sortedWith(
                 compareByDescending<ModelInfo> { it.id in popIds }
                     .thenByDescending { it.isFree }
@@ -878,10 +1182,14 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
         val reqBuilder = Request.Builder()
             .url("$cleanBase/chat/completions")
             .header("Content-Type", "application/json")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+            )
+            .header("Accept", if (stream) "text/event-stream, application/json" else "application/json")
         if (apiKey.isNotBlank()) {
             reqBuilder.header("Authorization", "Bearer $apiKey")
         }
-        if (stream) reqBuilder.header("Accept", "text/event-stream")
         if (cleanBase.contains("openrouter", ignoreCase = true)) {
             reqBuilder.header("HTTP-Referer", "https://github.com/alamin126666/ayan-agent")
             reqBuilder.header("X-Title", "Ayan Agent")
@@ -919,14 +1227,15 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
         tools: List<AgentToolSpec>,
         onDelta: (String) -> Unit,
         onThinkingDelta: ((String) -> Unit)? = null,
-        effort: AgentEffort = AgentEffort.MEDIUM
+        effort: AgentEffort = AgentEffort.MEDIUM,
+        onToolCallDelta: ((String, String) -> Unit)? = null
     ): ChatTurnResult = withContext(Dispatchers.IO) {
         try {
-            executeOpenAiTurn(apiKey, model, messages, tools, onDelta, onThinkingDelta, effort, includeEffortHints = true)
+            executeOpenAiTurn(apiKey, model, messages, tools, onDelta, onThinkingDelta, effort, includeEffortHints = true, onToolCallDelta = onToolCallDelta)
         } catch (e: ApiLimitException) {
             if (e.code in listOf(400, 404, 422)) {
                 try {
-                    executeOpenAiTurn(apiKey, model, messages, tools, onDelta, onThinkingDelta, effort, includeEffortHints = false)
+                    executeOpenAiTurn(apiKey, model, messages, tools, onDelta, onThinkingDelta, effort, includeEffortHints = false, onToolCallDelta = onToolCallDelta)
                 } catch (e2: ApiLimitException) {
                     val toolUnsupported = tools.isNotEmpty() && e2.code in listOf(400, 404, 422)
                     if (toolUnsupported) {
@@ -937,7 +1246,7 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
                                 else -> msg
                             }
                         }
-                        executeOpenAiTurn(apiKey, model, stripped, emptyList(), onDelta, onThinkingDelta, effort, includeEffortHints = false)
+                        executeOpenAiTurn(apiKey, model, stripped, emptyList(), onDelta, onThinkingDelta, effort, includeEffortHints = false, onToolCallDelta = onToolCallDelta)
                     } else {
                         throw e2
                     }
@@ -956,7 +1265,8 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
         onDelta: (String) -> Unit,
         onThinkingDelta: ((String) -> Unit)? = null,
         effort: AgentEffort = AgentEffort.MEDIUM,
-        includeEffortHints: Boolean = true
+        includeEffortHints: Boolean = true,
+        onToolCallDelta: ((String, String) -> Unit)? = null
     ): ChatTurnResult {
         val request = buildRequest(apiKey, model, messages, stream = true, tools = tools, effort = effort, includeEffortHints = includeEffortHints)
         val call = sharedHttpClient.newCall(request)
@@ -991,10 +1301,21 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
                     if (full.isNotEmpty()) onDelta(full)
                     val tcArr = msgObj?.get("tool_calls")?.takeIf { it.isJsonArray }?.asJsonArray
                     val parsedTools = parseToolCallsArray(tcArr)
+                    val usageObj = obj?.get("usage")?.takeIf { it.isJsonObject }?.asJsonObject
+                    val pTok = runCatching { usageObj?.get("prompt_tokens")?.asInt }.getOrNull() ?: 0
+                    val cTok = runCatching { usageObj?.get("completion_tokens")?.asInt }.getOrNull() ?: 0
+                    val tTok = runCatching { usageObj?.get("total_tokens")?.asInt }.getOrNull() ?: (pTok + cTok)
                     if (full.isBlank() && reasoning.isBlank() && parsedTools.isEmpty()) {
                         throw EOFException("Empty response from provider")
                     }
-                    return@use ChatTurnResult(full, parsedTools, reasoning)
+                    return@use ChatTurnResult(
+                        text = full,
+                        toolCalls = parsedTools,
+                        thinkingText = reasoning,
+                        promptTokens = pTok,
+                        completionTokens = cTok,
+                        totalTokens = tTok
+                    )
                 }
 
                 val acc = StringBuilder()
@@ -1003,6 +1324,12 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
                 val toolIds = mutableMapOf<Int, String>()
                 val toolNames = mutableMapOf<Int, StringBuilder>()
                 val toolArgs = mutableMapOf<Int, StringBuilder>()
+                var lastToolDeltaEmitMs = 0L
+                var lastEmittedToolArgsLen = -1
+                var lastEmittedToolIdx = -1
+                var streamPromptTokens = 0
+                var streamCompletionTokens = 0
+                var streamTotalTokens = 0
                 val source = body.source()
 
                 while (!source.exhausted()) {
@@ -1020,6 +1347,14 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
                         val errObj = chunkObj.get("error")?.takeIf { it.isJsonObject }?.asJsonObject
                         val errCode = runCatching { errObj?.get("code")?.asInt }.getOrNull() ?: 502
                         throw ApiLimitException(errCode, payload)
+                    }
+                    chunkObj.get("usage")?.takeIf { it.isJsonObject }?.asJsonObject?.let { u ->
+                        val p = runCatching { u.get("prompt_tokens")?.asInt }.getOrNull() ?: 0
+                        val c = runCatching { u.get("completion_tokens")?.asInt }.getOrNull() ?: 0
+                        val t = runCatching { u.get("total_tokens")?.asInt }.getOrNull() ?: (p + c)
+                        if (p > 0) streamPromptTokens = p
+                        if (c > 0) streamCompletionTokens = c
+                        if (t > 0) streamTotalTokens = t
                     }
                     val choices = chunkObj.get("choices")?.takeIf { it.isJsonArray }?.asJsonArray ?: continue
                     if (choices.size() == 0) continue
@@ -1057,6 +1392,7 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
                     val tcArray = deltaObj?.get("tool_calls")?.takeIf { it.isJsonArray }?.asJsonArray
                         ?: msgObj?.get("tool_calls")?.takeIf { it.isJsonArray }?.asJsonArray
                     if (tcArray != null) {
+                        var touchedIdx = -1
                         for (el in tcArray) {
                             if (!el.isJsonObject) continue
                             val tcObj = el.asJsonObject
@@ -1070,7 +1406,25 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
                             }
                             val fnArgs = fn?.get("arguments")?.takeIf { it.isJsonPrimitive }?.asString
                             if (!fnArgs.isNullOrEmpty()) {
-                                toolArgs.getOrPut(idx) { StringBuilder() }.append(fnArgs)
+                                val sb = toolArgs.getOrPut(idx) { StringBuilder() }
+                                if (sb.length < 180_000) sb.append(fnArgs)
+                            }
+                            touchedIdx = idx
+                        }
+                        if (onToolCallDelta != null && touchedIdx >= 0) {
+                            val activeName = toolNames[touchedIdx]?.toString()?.trim().orEmpty()
+                            if (activeName.isNotEmpty()) {
+                                val argsSb = toolArgs[touchedIdx]
+                                val argsLen = argsSb?.length ?: 0
+                                val now = System.currentTimeMillis()
+                                if (touchedIdx != lastEmittedToolIdx ||
+                                    (now - lastToolDeltaEmitMs >= 160L && argsLen != lastEmittedToolArgsLen)
+                                ) {
+                                    lastToolDeltaEmitMs = now
+                                    lastEmittedToolIdx = touchedIdx
+                                    lastEmittedToolArgsLen = argsLen
+                                    onToolCallDelta(activeName, argsSb?.toString().orEmpty())
+                                }
                             }
                         }
                     }
@@ -1093,7 +1447,10 @@ class OpenAiCompatibleClient(private val baseUrl: String) {
                 ChatTurnResult(
                     text = finalText,
                     toolCalls = assembledTools,
-                    thinkingText = finalThinking
+                    thinkingText = finalThinking,
+                    promptTokens = streamPromptTokens,
+                    completionTokens = streamCompletionTokens,
+                    totalTokens = if (streamTotalTokens > 0) streamTotalTokens else (streamPromptTokens + streamCompletionTokens)
                 )
             }
         } catch (e: CancellationException) {
@@ -1266,13 +1623,14 @@ class AnthropicClient {
         tools: List<AgentToolSpec>,
         onDelta: (String) -> Unit,
         onThinkingDelta: ((String) -> Unit)? = null,
-        effort: AgentEffort = AgentEffort.MEDIUM
+        effort: AgentEffort = AgentEffort.MEDIUM,
+        onToolCallDelta: ((String, String) -> Unit)? = null
     ): ChatTurnResult = withContext(Dispatchers.IO) {
         try {
-            executeAnthropicTurn(apiKey, model, messages, tools, onDelta, onThinkingDelta, effort, includeThinkingParam = true)
+            executeAnthropicTurn(apiKey, model, messages, tools, onDelta, onThinkingDelta, effort, includeThinkingParam = true, onToolCallDelta = onToolCallDelta)
         } catch (e: ApiLimitException) {
             if (e.code in listOf(400, 422)) {
-                executeAnthropicTurn(apiKey, model, messages, tools, onDelta, onThinkingDelta, effort, includeThinkingParam = false)
+                executeAnthropicTurn(apiKey, model, messages, tools, onDelta, onThinkingDelta, effort, includeThinkingParam = false, onToolCallDelta = onToolCallDelta)
             } else {
                 throw e
             }
@@ -1287,7 +1645,8 @@ class AnthropicClient {
         onDelta: (String) -> Unit,
         onThinkingDelta: ((String) -> Unit)? = null,
         effort: AgentEffort = AgentEffort.MEDIUM,
-        includeThinkingParam: Boolean = true
+        includeThinkingParam: Boolean = true,
+        onToolCallDelta: ((String, String) -> Unit)? = null
     ): ChatTurnResult {
         val request = buildRequest(apiKey, model, messages, stream = true, tools = tools, effort = effort, includeThinkingParam = includeThinkingParam)
         val call = sharedHttpClient.newCall(request)
@@ -1328,10 +1687,20 @@ class AnthropicClient {
                     if (fullThink.isNotEmpty()) onThinkingDelta?.invoke(fullThink)
                     val full = sb.toString()
                     if (full.isNotEmpty()) onDelta(full)
+                    val uObj = obj?.get("usage")?.takeIf { it.isJsonObject }?.asJsonObject
+                    val inTok = runCatching { uObj?.get("input_tokens")?.asInt }.getOrNull() ?: 0
+                    val outTok = runCatching { uObj?.get("output_tokens")?.asInt }.getOrNull() ?: 0
                     if (full.isBlank() && fullThink.isBlank() && toolList.isEmpty()) {
                         throw EOFException("Empty response from Anthropic")
                     }
-                    return@use ChatTurnResult(full, toolList, fullThink)
+                    return@use ChatTurnResult(
+                        text = full,
+                        toolCalls = toolList,
+                        thinkingText = fullThink,
+                        promptTokens = inTok,
+                        completionTokens = outTok,
+                        totalTokens = inTok + outTok
+                    )
                 }
 
                 val acc = StringBuilder()
@@ -1340,6 +1709,9 @@ class AnthropicClient {
                 val toolIds = mutableMapOf<Int, String>()
                 val toolNames = mutableMapOf<Int, String>()
                 val toolArgs = mutableMapOf<Int, StringBuilder>()
+                var lastAnthToolEmitMs = 0L
+                var anthInTokens = 0
+                var anthOutTokens = 0
                 val source = body.source()
 
                 while (!source.exhausted()) {
@@ -1352,13 +1724,25 @@ class AnthropicClient {
                         ?: continue
                     val type = chunkObj.get("type")?.takeIf { it.isJsonPrimitive }?.asString
                     if (type == "message_stop") break
-                    if (type == "content_block_start") {
+                    if (type == "message_start") {
+                        val u = chunkObj.get("message")?.takeIf { it.isJsonObject }?.asJsonObject
+                            ?.get("usage")?.takeIf { it.isJsonObject }?.asJsonObject
+                        anthInTokens = runCatching { u?.get("input_tokens")?.asInt }.getOrNull() ?: anthInTokens
+                    } else if (type == "message_delta") {
+                        val u = chunkObj.get("usage")?.takeIf { it.isJsonObject }?.asJsonObject
+                        anthOutTokens = runCatching { u?.get("output_tokens")?.asInt }.getOrNull() ?: anthOutTokens
+                    } else if (type == "content_block_start") {
                         val idx = runCatching { chunkObj.get("index")?.asInt }.getOrNull() ?: 0
                         val cb = chunkObj.get("content_block")?.takeIf { it.isJsonObject }?.asJsonObject
                         if (cb?.get("type")?.takeIf { it.isJsonPrimitive }?.asString == "tool_use") {
                             toolIds[idx] = cb.get("id")?.takeIf { it.isJsonPrimitive }?.asString ?: "tool_$idx"
-                            toolNames[idx] = cb.get("name")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                            val tName = cb.get("name")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                            toolNames[idx] = tName
                             toolArgs.getOrPut(idx) { StringBuilder() }
+                            if (tName.isNotEmpty()) {
+                                lastAnthToolEmitMs = System.currentTimeMillis()
+                                onToolCallDelta?.invoke(tName, "")
+                            }
                         }
                     } else if (type == "content_block_delta") {
                         val idx = runCatching { chunkObj.get("index")?.asInt }.getOrNull() ?: 0
@@ -1367,7 +1751,16 @@ class AnthropicClient {
                         when (dType) {
                             "input_json_delta" -> {
                                 val partial = deltaObj.get("partial_json")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
-                                toolArgs.getOrPut(idx) { StringBuilder() }.append(partial)
+                                val sb = toolArgs.getOrPut(idx) { StringBuilder() }
+                                if (sb.length < 180_000) sb.append(partial)
+                                val tName = toolNames[idx].orEmpty()
+                                if (onToolCallDelta != null && tName.isNotEmpty()) {
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastAnthToolEmitMs >= 160L) {
+                                        lastAnthToolEmitMs = now
+                                        onToolCallDelta(tName, sb.toString())
+                                    }
+                                }
                             }
                             "thinking_delta" -> {
                                 val partialThink = deltaObj.get("thinking")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
@@ -1410,7 +1803,10 @@ class AnthropicClient {
                 ChatTurnResult(
                     text = finalText,
                     toolCalls = toolList,
-                    thinkingText = finalThinking
+                    thinkingText = finalThinking,
+                    promptTokens = anthInTokens,
+                    completionTokens = anthOutTokens,
+                    totalTokens = anthInTokens + anthOutTokens
                 )
             }
         } catch (e: CancellationException) {
@@ -1468,25 +1864,17 @@ fun parseProviderErrorMessage(code: Int, rawBody: String): String {
         429 -> buildString {
             append("রেট লিমিট (Rate Limit 429):\n")
             append(extracted)
-            append("\n\nসমাধান: এই মডেলটির আপস্ট্রিম রিকোয়েস্ট লিমিট সাময়িকভাবে শেষ হয়েছে। অনুগ্রহ করে নিচের ড্রপডাউন থেকে অন্য কোনো নির্ভরযোগ্য ফ্রি মডেল সিলেক্ট করুন:\n")
-            append("• google/gemini-2.0-flash-exp:free\n")
-            append("• meta-llama/llama-3.3-70b-instruct:free\n")
-            append("• deepseek/deepseek-r1:free\n")
-            append("• qwen/qwen-2.5-coder-32b-instruct:free")
+            append("\n\nসমাধান: এই মডেল বা প্রোভাইডারের সাময়িক লিমিট শেষ হয়েছে। অনুগ্রহ করে অন্য মডেল সিলেক্ট করুন অথবা Keyless ফ্রি প্রোভাইডার (Free.ai, Kilo Code, OVHcloud AI, LLM7.io) ব্যবহার করুন।")
         }
         403 -> buildString {
             if (extracted.contains("agentic harness", ignoreCase = true) || extracted.contains("not available", ignoreCase = true)) {
                 append("মডেল সীমাবদ্ধতা (Restricted Endpoint 403):\n")
-                append("এই মডেলটি OpenRouter-এর সাধারণ ফ্রি রিকোয়েস্টে সীমাবদ্ধ।\n\n")
-                append("সমাধান: নিচের ড্রপডাউন থেকে যেকোনো ওপেন ও নির্ভরযোগ্য ফ্রি মডেল সিলেক্ট করুন:\n")
-                append("• google/gemini-2.0-flash-exp:free\n")
-                append("• meta-llama/llama-3.3-70b-instruct:free\n")
-                append("• deepseek/deepseek-r1:free\n")
-                append("• qwen/qwen-2.5-coder-32b-instruct:free")
+                append("এই মডেলটি বর্তমান প্রোভাইডারে সীমাবদ্ধ।\n\n")
+                append("সমাধান: নিচ থেকে অন্য ওপেন/ফ্রি মডেল বেছে নিন অথবা Free.ai / Kilo Code / OVHcloud AI / LLM7.io ব্যবহার করুন।")
             } else {
                 append("অ্যাক্সেস অনুমতি নেই (Forbidden 403):\n")
                 append(extracted)
-                append("\n\nসমাধান: মডেলটি পরিবর্তন করুন বা সঠিক পারমিশনযুক্ত API Key ব্যবহার করুন।")
+                append("\n\nসমাধান: API Key-এর পারমিশন/ক্রেডিট যাচাই করুন, অথবা Key ছাড়াই ফ্রি প্রোভাইডার (Free.ai, Kilo Code, OVHcloud AI, LLM7.io) সিলেক্ট করুন।")
             }
         }
         401 -> if (rawBody.contains("BA_UNLIMITED_EXPIRED")) {
@@ -1496,9 +1884,9 @@ fun parseProviderErrorMessage(code: Int, rawBody: String): String {
                 "১) Settings → AI Provider → BA UNLIMITED-এ গিয়ে \"DeepSeek Login ও Token Sync\" বাটনে ট্যাপ করে সাইন-ইন করুন — টোকেন অটো-সেভ হবে।\n" +
                 "২) অথবা আপনার নিজের DeepSeek Web userToken পেস্ট করে যুক্ত করুন।"
         } else {
-            "Authentication Error (401):\nAPI Key সঠিক নয় বা মেয়াদোত্তীর্ণ। অনুগ্রহ করে Settings থেকে সঠিক API Key যোগ করুন।"
+            "Authentication Error (401):\nAPI Key সঠিক নয় বা দেওয়া হয়নি (যেমন Ollama Cloud ব্যবহারে Key লাগে)। Settings থেকে সঠিক API Key দিন অথবা Key ছাড়াই ফ্রি প্রোভাইডার (Free.ai / Kilo Code / OVHcloud AI / LLM7.io) ব্যবহার করুন।"
         }
-        402 -> "Insufficient Balance (402):\nএকাউন্টে প্রয়োজনীয় ক্রেডিট বা ব্যালেন্স নেই। ফ্রি মডেল নির্বাচন করুন অথবা একাউন্ট টপ-আপ করুন।"
+        402 -> "Insufficient Balance / Free Quota Limit (402):\nএই প্রোভাইডার বা মডেলের ফ্রি কোটা শেষ হয়েছে বা ক্রেডিট প্রয়োজন। নিচ থেকে Free.ai / Kilo Code / OVHcloud AI / LLM7.io এর মতো Keyless ফ্রি প্রোভাইডার বাছাই করুন।"
         else -> "Provider Error ($code):\n$extracted"
     }
 }
